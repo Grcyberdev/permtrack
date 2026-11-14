@@ -13,6 +13,8 @@ import json
 import time
 import glob
 import re
+import threading
+import tempfile
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -37,6 +39,7 @@ SCOPES = [
 
 _GSPREAD_CLIENT = None
 _LAST_AUTH_TIME = 0.0
+_SHEETS_LOCK = threading.RLock()
 
 def get_service_account_credentials():
     """Locates service account credentials from env or local paths."""
@@ -65,17 +68,18 @@ def get_service_account_credentials():
 
 def get_gspread_client():
     global _GSPREAD_CLIENT, _LAST_AUTH_TIME
-    now = time.time()
-    if _GSPREAD_CLIENT is not None and (now - _LAST_AUTH_TIME < 1800):
+    with _SHEETS_LOCK:
+        now = time.time()
+        if _GSPREAD_CLIENT is not None and (now - _LAST_AUTH_TIME < 1800):
+            return _GSPREAD_CLIENT
+
+        creds = get_service_account_credentials()
+        if not creds:
+            raise ValueError("Google Service Account credentials not found.")
+
+        _GSPREAD_CLIENT = gspread.authorize(creds)
+        _LAST_AUTH_TIME = now
         return _GSPREAD_CLIENT
-
-    creds = get_service_account_credentials()
-    if not creds:
-        raise ValueError("Google Service Account credentials not found.")
-
-    _GSPREAD_CLIENT = gspread.authorize(creds)
-    _LAST_AUTH_TIME = now
-    return _GSPREAD_CLIENT
 
 def get_data_dir():
     """Returns persistent data directory (/data on Fly.io, else config/)."""
@@ -122,6 +126,10 @@ def classify_truck_category(supplier: str, liquor_types: str, bifurcation: str, 
     return "IMFL"
 
 def fetch_truck_endorsements(force: bool = False) -> Dict[str, Any]:
+    with _SHEETS_LOCK:
+        return _fetch_truck_endorsements_unlocked(force=force)
+
+def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
     """
     Fetches all truck endorsements from 'Truck Endorsements' (IMFL/Beer)
     and 'Country Spirit Endorsements' (CS).
@@ -329,14 +337,46 @@ def fetch_truck_endorsements(force: bool = False) -> Dict[str, Any]:
     _TRUCK_CACHE_TIME = now
 
     try:
-        with open(cache_file, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
+        cache_dir = os.path.dirname(os.path.abspath(cache_file))
+        os.makedirs(cache_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".tmp_trucks_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, cache_file)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            raise
     except Exception:
         pass
 
     return payload
 
 def update_truck_status(
+    sheet_name: str,
+    truck_number: str,
+    endorsement_date: str,
+    new_status: str,
+    date_arrived: Optional[str] = None,
+    date_completed: Optional[str] = None,
+    incident_note: Optional[str] = None
+) -> Dict[str, Any]:
+    with _SHEETS_LOCK:
+        return _update_truck_status_unlocked(
+            sheet_name=sheet_name,
+            truck_number=truck_number,
+            endorsement_date=endorsement_date,
+            new_status=new_status,
+            date_arrived=date_arrived,
+            date_completed=date_completed,
+            incident_note=incident_note,
+        )
+
+def _update_truck_status_unlocked(
     sheet_name: str,
     truck_number: str,
     endorsement_date: str,

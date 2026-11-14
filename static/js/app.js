@@ -213,19 +213,34 @@
   /**
    * Main Horizon Loader & Workspace Synchronizer
    */
+  let activeHorizonAbortController = null;
+  let horizonRequestSeq = 0;
+
   window.refreshCurrentHorizon = async function(showLoadingToast = false) {
     if (!AppState.isAuthenticated) return;
 
+    if (activeHorizonAbortController) {
+      activeHorizonAbortController.abort();
+    }
+    const controller = new AbortController();
+    activeHorizonAbortController = controller;
+    const reqId = ++horizonRequestSeq;
+
     const ind = document.getElementById('sync-status-indicator');
+    const bar = document.getElementById('top-loading-bar');
     if (ind) ind.innerText = 'Syncing...';
+    if (bar) bar.classList.add('active');
 
     try {
       const data = await AppAPI.fetchMovementAnalytics(
         AppState.horizonMode,
         AppState.anchorDate,
         AppState.customStartDate,
-        AppState.customEndDate
+        AppState.customEndDate,
+        controller.signal
       );
+
+      if (reqId !== horizonRequestSeq || controller.signal.aborted) return;
 
       if (data.horizon && data.horizon.available_dates) {
         AppState.availableDates = data.horizon.available_dates;
@@ -251,8 +266,17 @@
         AppUtils.showToast('Data refreshed successfully', 'success');
       }
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (reqId !== horizonRequestSeq) return;
       console.error('Failed to refresh horizon:', e);
       if (ind) ind.innerText = 'Offline';
+    } finally {
+      if (reqId === horizonRequestSeq) {
+        if (activeHorizonAbortController === controller) {
+          activeHorizonAbortController = null;
+        }
+        if (bar) bar.classList.remove('active');
+      }
     }
   };
 

@@ -5,6 +5,10 @@
 const WorkspaceIndents = {
   expandedPermits: new Set(),
   _debounceTimer: null,
+  _cachedRawPermits: null,
+  _cachedGroups: null,
+  _displayLimit: 100,
+  _lastScopeKey: null,
 
   parseDateSortKey(dateStr) {
     if (!dateStr) return '00000000';
@@ -42,8 +46,11 @@ const WorkspaceIndents = {
   },
 
   groupPermits(rawRecords) {
-    const groups = {};
     if (!rawRecords || !Array.isArray(rawRecords)) return [];
+    if (this._cachedRawPermits === rawRecords && this._cachedGroups) {
+      return this._cachedGroups;
+    }
+    const groups = {};
 
     rawRecords.forEach(item => {
       const pNum = String(item['Permit Number'] || '').trim();
@@ -103,7 +110,10 @@ const WorkspaceIndents = {
       g.totalLPL += lpl;
     });
 
-    return Object.values(groups);
+    const list = Object.values(groups);
+    this._cachedRawPermits = rawRecords;
+    this._cachedGroups = list;
+    return list;
   },
 
   getFilteredGroups(data) {
@@ -298,9 +308,20 @@ const WorkspaceIndents = {
     const expandBtn = document.getElementById('indents-expand-all-btn');
     if (!resultsContainer) return;
 
+    const d = data || AppState.movementData;
+    const scopeKey = `${AppState.indentStatusTab || 'ALL'}|${AppState.indentSearchQuery || ''}|${AppState.categoryFilter || 'ALL'}|${d && d.horizon ? d.horizon.label : ''}`;
+    if (this._lastScopeKey !== scopeKey) {
+      this._lastScopeKey = scopeKey;
+      this._displayLimit = 100;
+    }
+
     const filtered = this.getFilteredGroups(data);
     const totalEqCases = filtered.reduce((acc, g) => acc + g.totalEqCases, 0);
     const totalMRP = filtered.reduce((acc, g) => acc + g.totalMRP, 0);
+
+    const displayCount = Math.min(filtered.length, this._displayLimit || 100);
+    const displayed = filtered.slice(0, displayCount);
+    const remaining = filtered.length - displayed.length;
 
     if (statsBadge) {
       statsBadge.innerText = `${filtered.length} Indents • ${AppUtils.formatNumber(totalEqCases)} cs • ${AppUtils.formatCurrencyINR(totalMRP, true)}`;
@@ -314,7 +335,7 @@ const WorkspaceIndents = {
       <div class="mobile-cards-view">
         ${filtered.length === 0 ? `
           <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No indents match search or filter criteria</div>
-        ` : filtered.map(g => {
+        ` : displayed.map(g => {
           const isExp = this.expandedPermits.has(g.key);
           const isPending = g.status === 'PENDING';
           const passNumber = g.transitPass || g.permitNumber || 'Pending Official Pass';
@@ -405,7 +426,7 @@ const WorkspaceIndents = {
             <tbody>
               ${filtered.length === 0 ? `
                 <tr><td colspan="11" style="text-align:center;padding:3.5rem;color:var(--text-muted);">No indents found matching filter</td></tr>
-              ` : filtered.map((g, idx) => {
+              ` : displayed.map((g, idx) => {
                 const isExp = this.expandedPermits.has(g.key);
                 const isPending = g.status === 'PENDING';
                 const passNumber = g.transitPass || g.permitNumber || 'Pending Pass';
@@ -474,7 +495,15 @@ const WorkspaceIndents = {
       </div>
     `;
 
-    resultsContainer.innerHTML = mobileCardsHTML + tableHTML;
+    const loadMoreHTML = remaining > 0 ? `
+      <div style="display:flex;align-items:center;justify-content:center;gap:0.75rem;flex-wrap:wrap;padding:0.9rem 1rem;margin-top:0.5rem;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);">
+        <span style="font-size:0.8125rem;color:var(--text-muted);">Showing ${displayed.length} of ${filtered.length} indents</span>
+        <button class="action-btn" data-action="show-more-indents">Show Next ${Math.min(100, remaining)}</button>
+        <button class="action-btn" data-action="show-all-indents">Show All (${filtered.length})</button>
+      </div>
+    ` : '';
+
+    resultsContainer.innerHTML = mobileCardsHTML + tableHTML + loadMoreHTML;
   },
 
   renderInlineIndentSKUs(g, isMobile = false, colspan = 11) {
@@ -586,6 +615,12 @@ const WorkspaceIndents = {
         AppUtils.copyToClipboard(text, 'Warehouse floor pick-list copied');
       } else if (action === 'print-picklist') {
         window.print();
+      } else if (action === 'show-more-indents') {
+        WorkspaceIndents._displayLimit = (WorkspaceIndents._displayLimit || 100) + 100;
+        WorkspaceIndents.renderResultsOnly();
+      } else if (action === 'show-all-indents') {
+        WorkspaceIndents._displayLimit = 100000;
+        WorkspaceIndents.renderResultsOnly();
       }
     });
 

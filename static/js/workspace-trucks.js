@@ -330,7 +330,7 @@ const WorkspaceTrucks = {
       }).join('');
 
       const desktopTableHTML = `
-        <div class="table-responsive desktop-table-view" style="margin-top:1rem;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);overflow:hidden;">
+        <div class="table-responsive desktop-table-view" style="margin-top:1rem;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);overflow-x:auto;">
           <table class="data-table">
             <thead>
               <tr>
@@ -466,8 +466,9 @@ const WorkspaceTrucks = {
 
   renderBifurcationChips(bifStr) {
     if (!bifStr) return `<span style="color:var(--text-muted);font-size:0.75rem;">—</span>`;
-    // Split by comma
-    const parts = bifStr.split(',').map(p => p.trim()).filter(Boolean);
+    const parts = Array.isArray(bifStr)
+      ? bifStr.map(p => (typeof p === 'string' ? p : (p && p.brand ? `${p.brand}: ${p.cases}` : String(p)))).filter(Boolean)
+      : String(bifStr).split(',').map(p => p.trim()).filter(Boolean);
     if (!parts.length) return `<span style="color:var(--text-muted);font-size:0.75rem;">—</span>`;
 
     return `
@@ -571,11 +572,34 @@ const WorkspaceTrucks = {
   },
 
   async applyStatusUpdate(truck, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null) {
+    const prevSnapshot = {
+      status: truck.status,
+      date_arrived: truck.date_arrived,
+      date_completed: truck.date_completed,
+      incident_note: truck.incident_note
+    };
+    const prevTrucksData = AppState.trucksData;
+
+    const todayIST = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric'
+    }).format(new Date()).replace(/ /g, '-');
+
+    // Optimistic immediate UI update
+    truck.status = newStatus;
+    if (newStatus === 'Unloading' || newStatus === 'Not Opened') {
+      truck.date_arrived = dateArrived || truck.date_arrived || todayIST;
+    } else if (newStatus === 'Completed') {
+      truck.date_arrived = dateArrived || truck.date_arrived || todayIST;
+      truck.date_completed = dateCompleted || truck.date_completed || todayIST;
+    }
+    if (incidentNote !== null && incidentNote !== undefined) {
+      truck.incident_note = incidentNote;
+    }
+
     this._updatingTruckId = truck.id;
     this.render();
 
     try {
-      AppUtils.showToast(`Updating ${truck.truck_number} to ${newStatus}...`, 'info');
       await AppAPI.updateTruckStatus(
         truck.sheet_name,
         truck.truck_number,
@@ -585,8 +609,10 @@ const WorkspaceTrucks = {
         dateCompleted,
         incidentNote
       );
-      AppUtils.showToast(`Updated ${truck.truck_number} successfully!`, 'success');
+      AppUtils.showToast(`Updated ${truck.truck_number} -> ${newStatus}`, 'success');
     } catch (err) {
+      Object.assign(truck, prevSnapshot);
+      AppState.trucksData = prevTrucksData;
       AppUtils.showToast(`Failed to update ${truck.truck_number}: ${err.message}`, 'error');
     } finally {
       this._updatingTruckId = null;

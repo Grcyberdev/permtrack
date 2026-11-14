@@ -2089,7 +2089,6 @@ button {
 }
 
 .truck-mobile-card-list {
-  display: flex;
   flex-direction: column;
   gap: 0.75rem;
   margin-top: 1rem;
@@ -2169,6 +2168,7 @@ button {
   .view-segmented-ctrl,
   .search-box-wrap,
   .toast-container,
+  .top-loading-bar,
   #sync-modal,
   #period-picker-modal,
   #custom-range-modal,
@@ -2300,5 +2300,139 @@ button {
     color: #000000 !important;
     font-weight: 600 !important;
     font-size: 8.5pt !important;
+  }
+}
+
+/* ==========================================================================
+   ANIMATIONS, TOP LOADING BAR, LIGHT THEME TRUCK CONTRAST & RESPONSIVE POLISH
+   ========================================================================== */
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.top-loading-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(90deg, transparent 0%, var(--accent-amber, #f59e0b) 45%, #fbbf24 75%, transparent 100%);
+  background-size: 45% 100%;
+  background-repeat: no-repeat;
+  transition: opacity 0.18s ease;
+}
+
+.top-loading-bar.active {
+  opacity: 1;
+  animation: topBarSlide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes topBarSlide {
+  0% {
+    background-position: -55% 0;
+  }
+  100% {
+    background-position: 155% 0;
+  }
+}
+
+[data-theme="light"] .status-badge-unloading {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.35);
+}
+
+[data-theme="light"] .status-badge-not-opened {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.3);
+}
+
+[data-theme="light"] .status-badge-not-arrived {
+  background: rgba(100, 116, 139, 0.14);
+  color: #475569;
+  border-color: rgba(100, 116, 139, 0.32);
+}
+
+[data-theme="light"] .status-badge-completed {
+  background: rgba(5, 150, 105, 0.13);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.32);
+}
+
+[data-theme="light"] .status-badge-incident {
+  background: rgba(220, 38, 38, 0.13);
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+[data-theme="light"] .bond-tag-imfl {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.28);
+}
+
+[data-theme="light"] .bond-tag-beer {
+  background: rgba(109, 40, 217, 0.11);
+  color: #6d28d9;
+  border-color: rgba(109, 40, 217, 0.28);
+}
+
+[data-theme="light"] .bond-tag-cs {
+  background: rgba(185, 28, 28, 0.11);
+  color: #b91c1c;
+  border-color: rgba(185, 28, 28, 0.28);
+}
+
+@media screen and (max-width: 1240px) {
+  .brand-subtitle {
+    display: none;
+  }
+}
+
+@media screen and (max-width: 1120px) {
+  .app-header {
+    height: auto;
+    min-height: var(--header-height);
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .header-nav {
+    order: 3;
+    width: 100%;
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .header-nav::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media screen and (max-width: 768px) {
+  #shortcuts-btn {
+    display: none !important;
+  }
+
+  .toast-container {
+    bottom: calc(var(--mobile-nav-height, 64px) + 12px) !important;
+    left: 12px !important;
+    right: 12px !important;
+    max-width: none !important;
+  }
+
+  .mobile-nav-item {
+    font-size: 0.65rem;
+    padding: 4px 2px;
+    gap: 2px;
   }
 }

@@ -22,7 +22,9 @@ const AppAPI = {
       }
       return response;
     } catch (err) {
-      console.error(`API Request failed: ${url}`, err);
+      if (!err || err.name !== 'AbortError') {
+        console.error(`API Request failed: ${url}`, err);
+      }
       throw err;
     }
   },
@@ -70,7 +72,7 @@ const AppAPI = {
     }
   },
 
-  async fetchMovementAnalytics(mode = 'day', date = null, startDate = null, endDate = null) {
+  async fetchMovementAnalytics(mode = 'day', date = null, startDate = null, endDate = null, signal = null) {
     AppState.isLoadingMovement = true;
     const params = new URLSearchParams();
     params.set('mode', mode);
@@ -79,16 +81,20 @@ const AppAPI = {
     if (endDate) params.set('end_date', endDate);
 
     try {
-      const resp = await this.fetchWithAuth(`/api/analytics/movement?${params.toString()}`);
+      const fetchOpts = signal ? { signal } : {};
+      const resp = await this.fetchWithAuth(`/api/analytics/movement?${params.toString()}`, fetchOpts);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (signal && signal.aborted) return data;
       AppState.movementData = data;
       if (data.horizon && data.horizon.available_dates) {
         AppState.availableDates = data.horizon.available_dates;
       }
       return data;
     } finally {
-      AppState.isLoadingMovement = false;
+      if (!signal || !signal.aborted) {
+        AppState.isLoadingMovement = false;
+      }
     }
   },
 

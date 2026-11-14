@@ -8,9 +8,11 @@ import re
 from typing import Optional, Dict, Any, List, Tuple, Set
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -49,6 +51,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 def sync_bundled_data(force: bool = False) -> dict:
     """
@@ -1337,6 +1340,7 @@ async def save_godown_reconciliation(request: Request):
         with open(tmp_filepath, "w", encoding="utf-8") as f:
             json.dump(recon_data, f, indent=2)
         os.replace(tmp_filepath, filepath)
+        _MOVEMENT_RESPONSE_CACHE.clear()
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Failed to save reconciliation: {e}"})
         
@@ -1345,6 +1349,31 @@ async def save_godown_reconciliation(request: Request):
         "date_key": date_key,
         "entry": recon_data.get(date_key)
     })
+
+_MOVEMENT_RESPONSE_CACHE: Dict[Tuple, bytes] = {}
+_MOVEMENT_CACHE_MAX = 8
+
+def _get_movement_cache_signature(config_dir: str) -> Tuple:
+    recon_path = os.path.join(config_dir, GODOWN_RECON_FILE)
+    try:
+        recon_mtime = os.path.getmtime(recon_path)
+    except Exception:
+        recon_mtime = 0.0
+    backup_files = [
+        f for f in glob.glob(os.path.join(config_dir, "backup_permits_*.json"))
+        if "latest.json" not in f
+    ]
+    max_mtime = 0.0
+    total_size = 0
+    for fp in backup_files:
+        try:
+            st = os.stat(fp)
+            if st.st_mtime > max_mtime:
+                max_mtime = st.st_mtime
+            total_size += st.st_size
+        except Exception:
+            pass
+    return (len(backup_files), max_mtime, total_size, recon_mtime)
 
 @app.get("/api/analytics/movement")
 async def get_movement_analytics(
@@ -1363,7 +1392,30 @@ async def get_movement_analytics(
     if not user:
         return JSONResponse(status_code=401, content={"error": "Authentication required"})
 
+    no_cache_headers = {
+        "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0"
+    }
+
+    encoded_json = await run_in_threadpool(
+        _compute_movement_analytics_sync, mode, date, start_date, end_date
+    )
+    return Response(content=encoded_json, media_type="application/json", headers=no_cache_headers)
+
+def _compute_movement_analytics_sync(
+    mode: str = "day",
+    date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+) -> bytes:
     config_dir = automation_utils.get_data_dir()
+    cache_sig = _get_movement_cache_signature(config_dir)
+    cache_key = ((mode or "day").lower().strip(), date or "", start_date or "", end_date or "", cache_sig)
+    cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
+    if cached_bytes is not None:
+        return cached_bytes
+
     recon_data = load_normalized_godown_recon(config_dir)
     sku_rates = get_cached_sku_rates(config_dir)
 
@@ -2097,13 +2149,11 @@ async def get_movement_analytics(
         "permits": all_permits_raw
     }
 
-    no_cache_headers = {
-        "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
-        "Pragma": "no-cache",
-        "Expires": "0"
-    }
-
-    return JSONResponse(content=result_payload, headers=no_cache_headers)
+    encoded = json.dumps(result_payload, separators=(",", ":")).encode("utf-8")
+    if len(_MOVEMENT_RESPONSE_CACHE) >= _MOVEMENT_CACHE_MAX:
+        _MOVEMENT_RESPONSE_CACHE.pop(next(iter(_MOVEMENT_RESPONSE_CACHE)))
+    _MOVEMENT_RESPONSE_CACHE[cache_key] = encoded
+    return encoded
 
 LATEST_WEBHOOK_DATA = None
 
@@ -2399,6 +2449,7 @@ async def upload_results(request: Request):
         
         # Invalidate in-memory reconciled pending cache so cross-day fulfilled pending indents immediately disappear
         _RECONCILED_PENDING_CACHE.clear()
+        _MOVEMENT_RESPONSE_CACHE.clear()
 
         return JSONResponse(content={
             "status": "success",
@@ -2860,7 +2911,7 @@ async def get_truck_endorsements_endpoint(request: Request):
 
     force = request.query_params.get("force", "").lower() in ["true", "1", "yes"]
     try:
-        data = sheets_sync.fetch_truck_endorsements(force=force)
+        data = await run_in_threadpool(sheets_sync.fetch_truck_endorsements, force=force)
         return JSONResponse(content=data)
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Failed to fetch truck endorsements: {str(e)}"})
@@ -2888,7 +2939,8 @@ async def update_truck_status_endpoint(request: Request):
         if not truck_number or not new_status:
             return JSONResponse(status_code=400, content={"error": "truck_number and new_status are required"})
 
-        res = sheets_sync.update_truck_status(
+        res = await run_in_threadpool(
+            sheets_sync.update_truck_status,
             sheet_name=sheet_name,
             truck_number=truck_number,
             endorsement_date=endorsement_date,
@@ -2912,7 +2964,7 @@ async def sync_sales_sheet_endpoint(request: Request):
         return JSONResponse(status_code=401, content={"error": "Authentication required"})
 
     try:
-        res = sheets_sync.sync_sales_sheet_from_permtrack()
+        res = await run_in_threadpool(sheets_sync.sync_sales_sheet_from_permtrack)
         return JSONResponse(content=res)
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Failed to sync sales sheet: {str(e)}"})
@@ -2939,7 +2991,7 @@ async def webhook_upload_trucks(request: Request):
         if secret != expected_secret:
             return JSONResponse(status_code=403, content={"error": "Invalid webhook secret authorization"})
 
-        res = sheets_sync.fetch_truck_endorsements(force=True)
+        res = await run_in_threadpool(sheets_sync.fetch_truck_endorsements, force=True)
         return JSONResponse(content={
             "status": "success",
             "message": "Truck endorsements cache refreshed",
