@@ -252,7 +252,7 @@ const AppComponents = {
             </div>
           </td>
           <td>
-            <span class="badge-pack">${AppUtils.escapeHtml(item.pack_size)}</span>
+            <span class="pack-pill">${AppUtils.escapeHtml(item.pack_size)}</span>
           </td>
           <td class="text-right" style="font-family:var(--font-mono);font-weight:600;color:var(--text-primary);">
             ${AppUtils.formatInteger(item.cases)}
@@ -273,48 +273,145 @@ const AppComponents = {
       `;
     }).join('');
 
+    // Responsive Mobile Cards View (< 768px)
+    const mobileCardsHTML = `
+      <div class="mobile-cards-view">
+        ${list.map((item, idx) => {
+          const licenseesList = Array.isArray(item.licensees) ? item.licensees : [];
+          const licenseesDisplay = licenseesList.length > 0 
+            ? (licenseesList.length === 1 
+                ? AppUtils.escapeHtml(licenseesList[0]) 
+                : `${AppUtils.escapeHtml(licenseesList[0])} <span class="badge-subtle">+${licenseesList.length - 1} more</span>`)
+            : '<span style="color:var(--text-muted);">—</span>';
+
+          return `
+            <div class="mobile-entity-card">
+              <div class="mobile-card-header">
+                <div>
+                  <div class="mobile-card-title">${AppUtils.escapeHtml(item.brand_name)}</div>
+                  <div class="mobile-card-meta" style="margin-top:3px;display:flex;align-items:center;gap:4px;">
+                    ${AppComponents.renderCategoryBadge(item.category)}
+                    <span class="pack-pill">${AppUtils.escapeHtml(item.pack_size)}</span>
+                  </div>
+                </div>
+                <div class="mobile-card-stat">
+                  <div class="mobile-stat-primary" style="color:var(--accent-amber);">${AppUtils.formatNumber(item.total_cases_eq)} cs</div>
+                  <div class="mobile-stat-secondary">${item.permits_count} ${item.permits_count === 1 ? 'indent' : 'indents'}</div>
+                </div>
+              </div>
+
+              <div class="mobile-card-metrics-grid" style="margin-top:0.6rem;">
+                <div>
+                  <span class="m-metric-label">Cases to Load</span>
+                  <span class="m-metric-val" style="font-weight:700;">${AppUtils.formatInteger(item.cases)} cs</span>
+                </div>
+                <div>
+                  <span class="m-metric-label">Loose Bottles</span>
+                  <span class="m-metric-val">${AppUtils.formatInteger(item.bottles)} btls</span>
+                </div>
+                <div>
+                  <span class="m-metric-label">Total Needed</span>
+                  <span class="m-metric-val" style="color:var(--accent-amber);">${AppUtils.formatNumber(item.total_cases_eq)} cs</span>
+                </div>
+              </div>
+
+              ${licenseesList.length > 0 ? `
+                <div style="font-size:0.75rem;color:var(--text-muted);margin-top:0.6rem;padding-top:0.5rem;border-top:1px solid var(--border-hairline);">
+                  <span style="font-weight:600;color:var(--text-secondary);">Waiting:</span> ${licenseesDisplay}
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
     return `
-      <div class="table-container">
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:0.875rem 1.25rem;border-bottom:1px solid var(--border-hairline);background:var(--bg-surface-elevated);flex-wrap:wrap;gap:0.75rem;">
+      <div class="data-table-container" id="floor-picklist-view">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:0.875rem 1.25rem;border-bottom:1px solid var(--border-hairline);background:var(--bg-elevated);flex-wrap:wrap;gap:0.75rem;">
           <div>
             <span style="font-weight:700;color:var(--text-primary);font-size:0.95rem;">Warehouse Floor Loading Pick-List</span>
             <span style="color:var(--text-secondary);font-size:0.8rem;margin-left:0.5rem;">(${list.length} SKUs awaiting loading)</span>
           </div>
-          <div style="display:flex;gap:1.25rem;align-items:center;font-size:0.85rem;flex-wrap:wrap;">
-            <span>Cases to Load: <strong style="color:var(--text-primary);">${AppUtils.formatInteger(totalCasesOnly)} cs</strong></span>
-            <span>Loose: <strong style="color:var(--text-secondary);">${AppUtils.formatInteger(totalBottlesOnly)} btls</strong></span>
-            <span>Total Needed: <strong style="color:var(--accent-amber);">${AppUtils.formatNumber(totalEqCases)} cs</strong></span>
+          <div style="display:flex;gap:0.75rem;align-items:center;flex-wrap:wrap;">
+            <div style="display:flex;gap:1rem;align-items:center;font-size:0.85rem;margin-right:0.5rem;">
+              <span>Cases: <strong style="color:var(--text-primary);">${AppUtils.formatInteger(totalCasesOnly)} cs</strong></span>
+              <span>Loose: <strong style="color:var(--text-secondary);">${AppUtils.formatInteger(totalBottlesOnly)} btls</strong></span>
+              <span>Total: <strong style="color:var(--accent-amber);">${AppUtils.formatNumber(totalEqCases)} cs</strong></span>
+            </div>
+            <div style="display:flex;gap:0.5rem;">
+              <button class="action-btn" data-action="copy-picklist" title="Copy clean WhatsApp pick-list" style="padding:4px 10px;font-size:0.75rem;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span>Copy Pick-List</span>
+              </button>
+              <button class="action-btn" data-action="print-picklist" title="Print warehouse pick-list" style="padding:4px 10px;font-size:0.75rem;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+                <span>Print</span>
+              </button>
+            </div>
           </div>
         </div>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:36px;">#</th>
-              <th>Product / Brand</th>
-              <th>Pack</th>
-              <th class="text-right">Cases to Load</th>
-              <th class="text-right">Loose Btls</th>
-              <th class="text-right">Total Eq Cases</th>
-              <th class="text-center">Indents Waiting</th>
-              <th>Waiting Retailers</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${rowsHTML}
-          </tbody>
-          <tfoot>
-            <tr style="font-weight:700;background:var(--bg-surface-elevated);border-top:2px solid var(--border-strong);">
-              <td colspan="3">Total Pending Dispatch Requirements</td>
-              <td class="text-right" style="font-family:var(--font-mono);">${AppUtils.formatInteger(totalCasesOnly)}</td>
-              <td class="text-right" style="font-family:var(--font-mono);">${AppUtils.formatInteger(totalBottlesOnly)}</td>
-              <td class="text-right" style="font-family:var(--font-mono);color:var(--accent-amber);">${AppUtils.formatNumber(totalEqCases)} cs</td>
-              <td class="text-center" style="font-family:var(--font-mono);">${totalIndents}</td>
-              <td></td>
-            </tr>
-          </tfoot>
-        </table>
+
+        ${mobileCardsHTML}
+
+        <div class="data-table-wrapper desktop-table-view">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:36px;">#</th>
+                <th>Product / Brand</th>
+                <th>Pack</th>
+                <th class="text-right">Cases to Load</th>
+                <th class="text-right">Loose Btls</th>
+                <th class="text-right">Total Eq Cases</th>
+                <th class="text-center">Indents Waiting</th>
+                <th>Waiting Retailers</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsHTML}
+            </tbody>
+            <tfoot>
+              <tr style="font-weight:700;background:var(--bg-elevated);border-top:2px solid var(--border-strong);">
+                <td colspan="3">Total Pending Dispatch Requirements</td>
+                <td class="text-right" style="font-family:var(--font-mono);">${AppUtils.formatInteger(totalCasesOnly)}</td>
+                <td class="text-right" style="font-family:var(--font-mono);">${AppUtils.formatInteger(totalBottlesOnly)}</td>
+                <td class="text-right" style="font-family:var(--font-mono);color:var(--accent-amber);">${AppUtils.formatNumber(totalEqCases)} cs</td>
+                <td class="text-center" style="font-family:var(--font-mono);">${totalIndents}</td>
+                <td></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
       </div>
     `;
+  },
+
+  formatPickListText(list) {
+    if (!list || list.length === 0) return 'No pending items in floor pick-list.';
+    const totalEq = list.reduce((s, i) => s + (Number(i.total_cases_eq) || 0), 0);
+    const totalCs = list.reduce((s, i) => s + (Number(i.cases) || 0), 0);
+    const totalBtl = list.reduce((s, i) => s + (Number(i.bottles) || 0), 0);
+
+    let text = `📋 *BORGOHAIN ENTERPRISES — WAREHOUSE FLOOR PICK-LIST*\n`;
+    text += `📦 *Total Requirements:* *${AppUtils.formatNumber(totalEq)} cs* (${AppUtils.formatInteger(totalCs)} cases + ${AppUtils.formatInteger(totalBtl)} loose btls)\n`;
+    text += `🔢 *Pending SKUs:* ${list.length}\n`;
+    text += `-----------------------------------------\n`;
+
+    list.forEach((item, idx) => {
+      const licensees = Array.isArray(item.licensees) ? item.licensees.slice(0, 2).join(', ') : '';
+      text += `${idx + 1}. *${item.brand_name}* [${item.pack_size}]\n`;
+      text += `   👉 *${AppUtils.formatInteger(item.cases)} cs* + ${AppUtils.formatInteger(item.bottles)} btls (= *${AppUtils.formatNumber(item.total_cases_eq)} cs*)\n`;
+      if (licensees) {
+        const more = item.licensees.length > 2 ? ` (+${item.licensees.length - 2} more)` : '';
+        text += `   🏪 ${licensees}${more}\n`;
+      }
+    });
+
+    text += `-----------------------------------------\n`;
+    text += `_Generated via PermTrack Enterprise Terminal_`;
+    return text;
+  }
   }
 };
 

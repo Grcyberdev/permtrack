@@ -35,7 +35,7 @@ const WorkspaceParties = {
       );
     }
 
-    // Fix 12: Category filter in Retailers — use category cases as volume metric
+    // Fix 12: Category filter in Retailers — filter strictly to those with >0 volume in selected category
     const catFilter = AppState.categoryFilter || 'ALL';
     if (catFilter !== 'ALL') {
       const volProp = catFilter === 'BEER' ? 'beer_cases' : (catFilter === 'CS' ? 'cs_cases' : 'imfl_cases');
@@ -44,7 +44,7 @@ const WorkspaceParties = {
           ...p,
           filteredVolume: p[volProp] || 0.0
         }))
-        .filter(p => p.filteredVolume > 0 || (p.pending_cases > 0));
+        .filter(p => p.filteredVolume > 0);
     } else {
       parties = parties.map(p => ({
         ...p,
@@ -84,7 +84,7 @@ const WorkspaceParties = {
 
     const toolbarHTML = `
       <div class="table-toolbar">
-        <div class="search-box-wrap">
+        <div class="search-box-wrap ${AppState.partySearchQuery ? 'has-value' : ''}">
           <svg class="search-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
@@ -96,6 +96,8 @@ const WorkspaceParties = {
             placeholder="Search retailer name, shop or district..."
             value="${AppUtils.escapeHtml(AppState.partySearchQuery)}"
           />
+          <button class="search-clear-btn" data-action="clear-search" data-target="parties-search-input" title="Clear Search">✕</button>
+          <span class="search-kbd-hint">/</span>
         </div>
         <div style="display:flex;align-items:center;gap:0.75rem;">
           <span class="table-stats-badge" id="parties-stats-badge">
@@ -129,7 +131,11 @@ const WorkspaceParties = {
     const totalPending = parties.reduce((acc, p) => acc + (p.pending_cases || 0), 0);
 
     if (statsBadge) {
-      statsBadge.innerText = `${parties.length} Retailers • ${AppUtils.formatNumber(totalCases)} cs • ${AppUtils.formatCurrencyINR(totalMRP, true)}`;
+      if (catFilter !== 'ALL') {
+        statsBadge.innerText = `${parties.length} Retailers • ${AppUtils.formatNumber(totalCases)} ${catFilter} cs (Filtered)`;
+      } else {
+        statsBadge.innerText = `${parties.length} Retailers • ${AppUtils.formatNumber(totalCases)} cs • ${AppUtils.formatCurrencyINR(totalMRP, true)}`;
+      }
     }
 
     // Responsive Mobile Cards View (< 768px)
@@ -290,7 +296,7 @@ const WorkspaceParties = {
             <tfoot>
               <tr style="background:var(--bg-elevated);font-weight:700;border-top:1px solid var(--border-strong);">
                 <td colspan="3" style="text-align:right;text-transform:uppercase;font-size:0.75rem;color:var(--text-muted);">
-                  Totals (${parties.length} Retailers):
+                  Totals (${parties.length} Retailers${catFilter !== 'ALL' ? ' • ' + catFilter : ''}):
                 </td>
                 <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(totalCases)}</td>
                 <td></td>
@@ -322,6 +328,16 @@ const WorkspaceParties = {
         window.inspectParty(target.dataset.name);
       } else if (action === 'sort') {
         WorkspaceParties.setSort(target.dataset.col);
+      } else if (action === 'clear-search') {
+        AppState.partySearchQuery = '';
+        const inp = document.getElementById('parties-search-input');
+        if (inp) {
+          inp.value = '';
+          const wrap = inp.closest('.search-box-wrap');
+          if (wrap) wrap.classList.remove('has-value');
+          inp.focus();
+        }
+        WorkspaceParties.renderPartiesResults();
       }
     });
 
@@ -329,6 +345,10 @@ const WorkspaceParties = {
     container.addEventListener('input', (e) => {
       if (e.target.id === 'parties-search-input') {
         AppState.partySearchQuery = e.target.value;
+        const wrap = e.target.closest('.search-box-wrap');
+        if (wrap) {
+          wrap.classList.toggle('has-value', Boolean(e.target.value));
+        }
         clearTimeout(WorkspaceParties._debounceTimer);
         WorkspaceParties._debounceTimer = setTimeout(() => {
           WorkspaceParties.renderPartiesResults();

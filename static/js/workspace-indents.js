@@ -122,7 +122,7 @@ const WorkspaceIndents = {
       filtered = allGroups.filter(g => g.fulfilledFromCarryOver);
     }
 
-    // Fix 23: search matches retailer name, licensee, retailer code, permit, TP, indent number, vehicle
+    // Fix 23: search matches retailer name, licensee, retailer code, permit, TP, indent number, vehicle, or brand SKU
     const q = (AppState.indentSearchQuery || '').toLowerCase().trim();
     if (q) {
       filtered = filtered.filter(g =>
@@ -132,7 +132,8 @@ const WorkspaceIndents = {
         (g.permitNumber || '').toLowerCase().includes(q) ||
         (g.transitPass || '').toLowerCase().includes(q) ||
         (g.indentNumber || '').toLowerCase().includes(q) ||
-        (g.vehicleNumber || '').toLowerCase().includes(q)
+        (g.vehicleNumber || '').toLowerCase().includes(q) ||
+        (g.lines && g.lines.some(l => (l['Product Name'] || l.ProductName || '').toLowerCase().includes(q)))
       );
     }
 
@@ -249,7 +250,7 @@ const WorkspaceIndents = {
 
     const toolbarHTML = `
       <div class="table-toolbar">
-        <div class="search-box-wrap">
+        <div class="search-box-wrap ${AppState.indentSearchQuery ? 'has-value' : ''}">
           <svg class="search-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
@@ -258,9 +259,11 @@ const WorkspaceIndents = {
             type="text"
             id="indents-search-input"
             class="search-input"
-            placeholder="Search Retailer, Licensee, Code, Permit #, Transit Pass, Vehicle..."
+            placeholder="Search Retailer, Licensee, Code, Permit #, Transit Pass, Vehicle, Brand..."
             value="${AppUtils.escapeHtml(AppState.indentSearchQuery)}"
           />
+          <button class="search-clear-btn" data-action="clear-search" data-target="indents-search-input" title="Clear Search">✕</button>
+          <span class="search-kbd-hint">/</span>
         </div>
         <div style="display:flex;align-items:center;gap:0.75rem;">
           <span class="table-stats-badge" id="indents-stats-badge">
@@ -567,12 +570,32 @@ const WorkspaceIndents = {
         WorkspaceIndents.setSort(target.dataset.col);
       } else if (action === 'toggle-all-expansions') {
         WorkspaceIndents.toggleAllExpansions();
+      } else if (action === 'clear-search') {
+        AppState.indentSearchQuery = '';
+        const inp = document.getElementById('indents-search-input');
+        if (inp) {
+          inp.value = '';
+          const wrap = inp.closest('.search-box-wrap');
+          if (wrap) wrap.classList.remove('has-value');
+          inp.focus();
+        }
+        WorkspaceIndents.renderIndentsResults();
+      } else if (action === 'copy-picklist') {
+        const pickList = (AppState.movementData && AppState.movementData.pending_pick_list) || [];
+        const text = AppComponents.formatPickListText(pickList);
+        AppUtils.copyToClipboard(text, 'Warehouse floor pick-list copied');
+      } else if (action === 'print-picklist') {
+        window.print();
       }
     });
 
     container.addEventListener('input', (e) => {
       if (e.target.id === 'indents-search-input') {
         AppState.indentSearchQuery = e.target.value;
+        const wrap = e.target.closest('.search-box-wrap');
+        if (wrap) {
+          wrap.classList.toggle('has-value', Boolean(e.target.value));
+        }
         clearTimeout(WorkspaceIndents._debounceTimer);
         WorkspaceIndents._debounceTimer = setTimeout(() => {
           WorkspaceIndents.renderIndentsResults();

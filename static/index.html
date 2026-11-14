@@ -18,7 +18,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261103_03">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261114_01">
 </head>
 <body>
 
@@ -105,6 +105,9 @@
       <!-- Theme Switcher -->
       <button id="theme-toggle-btn" class="theme-toggle-btn" onclick="toggleTheme()" title="Switch Light/Dark Theme">
       </button>
+
+      <!-- Keyboard Shortcuts Help -->
+      <button class="action-btn" id="shortcuts-btn" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)" style="padding:6px 9px;font-family:var(--font-mono);font-size:0.775rem;font-weight:700;">?</button>
 
       <!-- User Profile Badge -->
       <div id="user-profile-badge" style="display:flex;align-items:center;"></div>
@@ -228,12 +231,12 @@
 
       <div style="padding:1.25rem;">
         <!-- Scraper Active Job Status Card -->
-        <div class="sync-job-status-card" style="display:flex;align-items:center;justify-content:space-between;background:var(--bg-card);border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:0.875rem 1rem;margin-bottom:1rem;">
+        <div class="sync-job-status-card" style="display:flex;align-items:center;justify-content:space-between;background:var(--bg-card);border:1px solid var(--border-hairline);border-radius:var(--radius-md);padding:0.875rem 1rem;margin-bottom:1rem;">
           <div style="display:flex;align-items:center;gap:0.75rem;">
             <span id="sync-job-dot" class="sync-dot idle"></span>
             <div>
               <div style="display:flex;align-items:center;gap:0.5rem;">
-                <span id="sync-job-stage" style="font-weight:600;font-size:0.85rem;color:var(--text-main);">Standby / Idle</span>
+                <span id="sync-job-stage" style="font-weight:600;font-size:0.85rem;color:var(--text-primary);">Standby / Idle</span>
                 <span id="sync-job-progress" style="font-family:var(--font-mono);font-size:0.75rem;color:var(--accent-amber);font-weight:700;"></span>
               </div>
               <div id="sync-job-details" style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;">Standby</div>
@@ -265,6 +268,48 @@
 
         <div id="sync-modal-logs" class="terminal-logs-window">
           Terminal standby. Ready for sync trigger or real-time log streaming.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Reference Modal -->
+  <div id="shortcuts-modal" class="drawer-backdrop" onclick="if(event.target===this)closeShortcutsModal()">
+    <div class="modal-dialog-surface" style="max-width:440px;width:95%;">
+      <div class="modal-dialog-header">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span style="font-size:1.1rem;">⌨️</span>
+          <span class="modal-dialog-title">Keyboard Shortcuts</span>
+        </div>
+        <button class="drawer-close-btn" onclick="closeShortcutsModal()" aria-label="Close Shortcuts">✕</button>
+      </div>
+
+      <div style="padding:1.25rem;">
+        <div class="shortcuts-grid">
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Focus Active Search</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">/</kbd> <span style="font-size:0.75rem;color:var(--text-muted);">or</span> <kbd class="shortcut-key">⌘K</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Step Horizon Back / Forward</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">[</kbd> <kbd class="shortcut-key">]</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Switch Period Mode (Day / Week / Month)</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">D</kbd> <kbd class="shortcut-key">W</kbd> <kbd class="shortcut-key">M</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Switch Workspaces (1 - 5)</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">1</kbd> - <kbd class="shortcut-key">5</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Toggle Shortcuts Reference</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">?</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Close Modal / Slide-Out Drawer</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">Esc</kbd></span>
+          </div>
         </div>
       </div>
     </div>
@@ -302,17 +347,17 @@
   <div id="toast-container" class="toast-container"></div>
 
   <!-- Modular Frontend Architecture Scripts -->
-  <script src="/static/js/state.js?v=20261103_03"></script>
-  <script src="/static/js/utils.js?v=20261103_03"></script>
-  <script src="/static/js/api.js?v=20261103_03"></script>
-  <script src="/static/js/components.js?v=20261103_03"></script>
-  <script src="/static/js/workspace-pulse.js?v=20261103_03"></script>
-  <script src="/static/js/workspace-products.js?v=20261103_03"></script>
-  <script src="/static/js/workspace-indents.js?v=20261103_03"></script>
-  <script src="/static/js/workspace-parties.js?v=20261103_03"></script>
-  <script src="/static/js/workspace-godown.js?v=20261103_03"></script>
-  <script src="/static/js/exports.js?v=20261103_03"></script>
-  <script src="/static/js/app.js?v=20261103_03"></script>
+  <script src="/static/js/state.js?v=20261114_01"></script>
+  <script src="/static/js/utils.js?v=20261114_01"></script>
+  <script src="/static/js/api.js?v=20261114_01"></script>
+  <script src="/static/js/components.js?v=20261114_01"></script>
+  <script src="/static/js/workspace-pulse.js?v=20261114_01"></script>
+  <script src="/static/js/workspace-products.js?v=20261114_01"></script>
+  <script src="/static/js/workspace-indents.js?v=20261114_01"></script>
+  <script src="/static/js/workspace-parties.js?v=20261114_01"></script>
+  <script src="/static/js/workspace-godown.js?v=20261114_01"></script>
+  <script src="/static/js/exports.js?v=20261114_01"></script>
+  <script src="/static/js/app.js?v=20261114_01"></script>
 
 </body>
 </html>

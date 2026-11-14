@@ -53,9 +53,16 @@ const AppExports = {
     }
     text += `\n`;
 
-    text += `📦 *TOTAL DISPATCH:* *${AppUtils.formatNumber(s.total_cases)} Cases* (${AppUtils.formatCurrencyINR(s.total_mrp, true)})\n`;
-    text += `📈 *Velocity:* ${AppUtils.formatNumber(s.cases_per_day, 1)} cs/day${deltaStr}\n`;
-    text += `🏢 *Active Licensees:* ${s.active_parties_count} | *Dispatches:* ${s.permits_count}\n\n`;
+    if (catFilter !== 'ALL') {
+      const cinfo = cat[catFilter] || {};
+      text += `📦 *TOTAL DISPATCH (${catFilter}):* *${AppUtils.formatNumber(cinfo.cases || 0)} Cases* (${AppUtils.formatCurrencyINR(cinfo.mrp || 0, true)})\n`;
+      text += `📈 *Velocity:* ${AppUtils.formatNumber(cinfo.velocity_per_day || 0, 1)} cs/day\n`;
+      text += `🏢 *Dispatches (${catFilter}):* ${cinfo.dispatched_permits || cinfo.permits || 0}\n\n`;
+    } else {
+      text += `📦 *TOTAL DISPATCH:* *${AppUtils.formatNumber(s.total_cases)} Cases* (${AppUtils.formatCurrencyINR(s.total_mrp, true)})\n`;
+      text += `📈 *Velocity:* ${AppUtils.formatNumber(s.cases_per_day, 1)} cs/day${deltaStr}\n`;
+      text += `🏢 *Active Licensees:* ${s.active_parties_count} | *Dispatches:* ${s.permits_count}\n\n`;
+    }
 
     text += `*Category Breakdown:*\n`;
     text += `🍺 *Beer:* ${AppUtils.formatNumber(beer.cases)} cs (${beer.share_pct || 0}%) • ${AppUtils.formatCurrencyINR(beer.mrp, true)}\n`;
@@ -63,7 +70,12 @@ const AppExports = {
     text += `🍶 *CS:* ${AppUtils.formatNumber(cs.cases)} cs (${cs.share_pct || 0}%) • ${AppUtils.formatCurrencyINR(cs.mrp, true)}\n\n`;
 
     if (s.pending_permits_count > 0) {
-      text += `⏳ *Active Pending in Bond:* ${s.pending_permits_count} Indents (${AppUtils.formatNumber(s.pending_cases)} cs • ${AppUtils.formatCurrencyINR(s.pending_mrp, true)})\n\n`;
+      if (catFilter !== 'ALL') {
+        const cinfo = cat[catFilter] || {};
+        text += `⏳ *Active Pending in Bond (${catFilter}):* ${cinfo.pending_permits || 0} Indents (${AppUtils.formatNumber(cinfo.pending_cases || 0)} cs • ${AppUtils.formatCurrencyINR(cinfo.pending_mrp || 0, true)})\n\n`;
+      } else {
+        text += `⏳ *Active Pending in Bond:* ${s.pending_permits_count} Indents (${AppUtils.formatNumber(s.pending_cases)} cs • ${AppUtils.formatCurrencyINR(s.pending_mrp, true)})\n\n`;
+      }
     }
 
     if (s.godown_cases !== null && s.godown_cases !== undefined) {
@@ -108,6 +120,7 @@ const AppExports = {
     const catFilter = AppState.categoryFilter || 'ALL';
 
     // Tab 1: 1_Summary
+    const cinfo = catFilter !== 'ALL' ? (cat[catFilter] || {}) : null;
     const summaryRows = [
       ["BORGOHAIN ENTERPRISES PRIVATE LIMITED - ASSAM EXCISE TERMINAL"],
       ["Time Horizon", h.display_label || ""],
@@ -116,23 +129,23 @@ const AppExports = {
       ["End Date", h.end_date || ""],
       [],
       ["Metric", "Value", "Unit"],
-      ["Total Dispatched Equivalent Cases", s.total_cases || 0, "Cases"],
-      ["Physical Dispatched Cases", s.cases_only || 0, "Cases"],
-      ["Loose Bottles Dispatched", s.bottles_only || 0, "Bottles"],
-      ["Total Bond Revenue (MRP)", s.total_mrp || 0, "INR"],
-      ["Average Case Realization", s.avg_case_price || 0, "INR / Case"],
+      ["Total Dispatched Equivalent Cases", cinfo ? (cinfo.cases || 0) : (s.total_cases || 0), "Cases"],
+      ["Physical Dispatched Cases", cinfo ? (cinfo.cases_only || 0) : (s.cases_only || 0), "Cases"],
+      ["Loose Bottles Dispatched", cinfo ? (cinfo.bottles || 0) : (s.bottles_only || 0), "Bottles"],
+      ["Total Bond Revenue (MRP)", cinfo ? (cinfo.mrp || 0) : (s.total_mrp || 0), "INR"],
+      ["Average Case Realization", cinfo ? (cinfo.cases > 0 ? (cinfo.mrp / cinfo.cases) : 0) : (s.avg_case_price || 0), "INR / Case"],
       ["Operating Days", s.active_days || 0, "Days"],
-      ["Daily Sales Velocity", s.cases_per_day || 0, "Cases / Day"],
+      ["Daily Sales Velocity", cinfo ? (cinfo.velocity_per_day || 0) : (s.cases_per_day || 0), "Cases / Day"],
       ["Active Ordering Retailers", s.active_parties_count || 0, "Retailers"],
-      ["Total Dispatches / Permits", s.permits_count || 0, "Permits"],
+      ["Total Dispatches / Permits", cinfo ? (cinfo.dispatched_permits || cinfo.permits || 0) : (s.permits_count || 0), "Permits"],
       [],
       ["Category", "Dispatched Cases", "Volume Share (%)", "Total MRP (INR)", "Bulk Litres (BL)", "LPL"],
       ["BEER", cat.BEER?.cases || 0, cat.BEER?.share_pct || 0, cat.BEER?.mrp || 0, cat.BEER?.bulk_litres || 0, cat.BEER?.lpl || 0],
       ["IMFL", cat.IMFL?.cases || 0, cat.IMFL?.share_pct || 0, cat.IMFL?.mrp || 0, cat.IMFL?.bulk_litres || 0, cat.IMFL?.lpl || 0],
       ["CS", cat.CS?.cases || 0, cat.CS?.share_pct || 0, cat.CS?.mrp || 0, cat.CS?.bulk_litres || 0, cat.CS?.lpl || 0],
       [],
-      ["Pending Indents in Bond", s.pending_permits_count || 0, "Indents"],
-      ["Pending Volume Required", s.pending_cases || 0, "Cases"],
+      ["Pending Indents in Bond", cinfo ? (cinfo.pending_permits || 0) : (s.pending_permits_count || 0), "Indents"],
+      ["Pending Volume Required", cinfo ? (cinfo.pending_cases || 0) : (s.pending_cases || 0), "Cases"],
       ["Physical Godown Cases", s.godown_cases !== null ? s.godown_cases : "N/A", "Cases"],
       ["Net Variance", s.difference !== null ? s.difference : "N/A", "Cases"]
     ];

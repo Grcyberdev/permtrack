@@ -33,6 +33,7 @@ const WorkspacePulse = {
     let displayPendingCases = s.pending_cases;
     let displayPendingMRP = s.pending_mrp;
     let displayDispatchedPermits = s.permits_count;
+    let displayPendingPermits = s.pending_permits_count || 0;
 
     if (catFilter !== 'ALL' && cat[catFilter]) {
       const cinfo = cat[catFilter];
@@ -43,8 +44,11 @@ const WorkspacePulse = {
       displayAvgCasePrice = cinfo.cases > 0 ? (cinfo.mrp / cinfo.cases) : 0;
       displayPendingCases = cinfo.pending_cases || 0;
       displayPendingMRP = cinfo.pending_mrp || 0;
-      displayDispatchedPermits = cinfo.permits || 0;
+      displayDispatchedPermits = (cinfo.dispatched_permits !== undefined) ? cinfo.dispatched_permits : (cinfo.permits || 0);
+      displayPendingPermits = (cinfo.pending_permits !== undefined) ? cinfo.pending_permits : 0;
     }
+
+    const displayTotalPermits = displayDispatchedPermits + displayPendingPermits;
 
     // Filter indicator chip (Fix 12)
     const filterChipHTML = catFilter !== 'ALL' ? `
@@ -64,7 +68,7 @@ const WorkspacePulse = {
         <div class="kpi-surface-card">
           <div class="kpi-header">
             <span class="kpi-title">Dispatched Volume</span>
-            ${AppComponents.renderDeltaBadge(prev.delta_cases_pct, 'vs ' + (horizon.prev_display_label || 'prior'))}
+            ${catFilter === 'ALL' ? AppComponents.renderDeltaBadge(prev.delta_cases_pct, 'vs ' + (horizon.prev_display_label || 'prior')) : `<span class="badge-subtle">${catFilter}</span>`}
           </div>
           <div class="kpi-value-row">
             <span class="kpi-value">${AppUtils.formatNumber(displayCases)}</span>
@@ -81,7 +85,7 @@ const WorkspacePulse = {
         <div class="kpi-surface-card">
           <div class="kpi-header">
             <span class="kpi-title">Bond Turnover (MRP)</span>
-            ${AppComponents.renderDeltaBadge(prev.delta_mrp_pct, 'vs ' + (horizon.prev_display_label || 'prior'))}
+            ${catFilter === 'ALL' ? AppComponents.renderDeltaBadge(prev.delta_mrp_pct, 'vs ' + (horizon.prev_display_label || 'prior')) : `<span class="badge-subtle">${catFilter}</span>`}
           </div>
           <div class="kpi-value-row">
             <span class="kpi-value">${AppUtils.formatCurrencyINR(displayMRP, true)}</span>
@@ -93,21 +97,21 @@ const WorkspacePulse = {
           </div>
         </div>
 
-        <!-- Card 3: Bond Indents & Pipeline (Fix 37: main value = dispatched permits, subtitle = +N pending) -->
+        <!-- Card 3: Bond Indents & Pipeline -->
         <div class="kpi-surface-card">
           <div class="kpi-header">
             <span class="kpi-title">Indents & Pipeline</span>
-            <span class="kpi-counter">${AppUtils.formatInteger(s.permits_count + (s.pending_permits_count || 0))} Total</span>
+            <span class="kpi-counter">${AppUtils.formatInteger(displayTotalPermits)} Total</span>
           </div>
           <div class="kpi-value-row">
             <span class="kpi-value">${AppUtils.formatInteger(displayDispatchedPermits)}</span>
             <span class="kpi-unit">dispatched</span>
           </div>
           <div class="kpi-subtitle">
-            ${s.pending_permits_count > 0 ? `
+            ${displayPendingPermits > 0 ? `
               <button class="kpi-pending-link" data-action="go-pending-indents">
                 <span class="status-dot dot-warning"></span>
-                <span>+${s.pending_permits_count} pending (${AppUtils.formatNumber(displayPendingCases)} cs)</span>
+                <span>+${displayPendingPermits} pending (${AppUtils.formatNumber(displayPendingCases)} cs)</span>
               </button>
             ` : `<span style="color:var(--status-success);"><span class="status-dot dot-success"></span>All Indents Clear</span>`}
           </div>
@@ -117,7 +121,7 @@ const WorkspacePulse = {
         <div class="kpi-surface-card" style="cursor:pointer;" data-action="view-month" title="Click to view full Month breakdown">
           <div class="kpi-header">
             <span class="kpi-title">${AppState.horizonMode === 'month' ? 'Monthly Total Sales' : 'Monthly Sales (MTD)'}</span>
-            <span class="kpi-counter">${s.mtd_label || (horizon.display_label || 'Month')}</span>
+            <span class="kpi-counter">${s.mtd_label || (horizon.display_label || 'Month')}${catFilter !== 'ALL' ? ' (All Cats)' : ''}</span>
           </div>
           <div class="kpi-value-row">
             <span class="kpi-value">${AppUtils.formatNumber(s.mtd_cases || s.total_cases)}</span>

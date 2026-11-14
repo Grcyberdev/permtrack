@@ -112,7 +112,7 @@ const WorkspaceProducts = {
   renderBrandMatrixShell(data) {
     return `
       <div class="table-toolbar">
-        <div class="search-box-wrap">
+        <div class="search-box-wrap ${AppState.productSearchQuery ? 'has-value' : ''}">
           <svg class="search-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
@@ -124,6 +124,8 @@ const WorkspaceProducts = {
             placeholder="Search brands or SKUs..."
             value="${AppUtils.escapeHtml(AppState.productSearchQuery)}"
           />
+          <button class="search-clear-btn" data-action="clear-search" data-target="products-search-input" title="Clear Search">✕</button>
+          <span class="search-kbd-hint">/</span>
         </div>
         <div style="display:flex;align-items:center;gap:0.75rem;">
           <span class="table-stats-badge" id="products-stats-badge">
@@ -217,6 +219,15 @@ const WorkspaceProducts = {
                   ${this.renderInlineBrandDetails(b, true)}
                 </div>
               ` : ''}
+
+              <div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:0.6rem;padding-top:0.5rem;border-top:1px solid var(--border-hairline);">
+                <button class="action-btn" style="padding:3px 8px;font-size:0.75rem;" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" title="View indents containing this brand">
+                  View Indents →
+                </button>
+                <button class="action-btn" style="padding:3px 8px;font-size:0.75rem;" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}">
+                  Inspect Brand →
+                </button>
+              </div>
             </div>
           `;
         }).join('')}
@@ -271,9 +282,14 @@ const WorkspaceProducts = {
                     </td>
                     <td class="num-tabular" style="color:var(--text-muted);font-size:0.75rem;">${idx + 1}</td>
                     <td style="font-weight:600;">
-                      <a href="#" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}" class="table-entity-link">
-                        ${AppUtils.escapeHtml(b.name)}
-                      </a>
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                        <a href="#" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}" class="table-entity-link">
+                          ${AppUtils.escapeHtml(b.name)}
+                        </a>
+                        <button class="action-btn" style="padding:1px 6px;font-size:0.7rem;" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" title="View indents containing this brand">
+                          Indents →
+                        </button>
+                      </div>
                     </td>
                     <td>${AppComponents.renderCategoryBadge(b.category)}</td>
                     <td class="cell-num" style="text-align:right;font-weight:700;">
@@ -399,24 +415,95 @@ const WorkspaceProducts = {
     `;
   },
 
+  setPackSort(col) {
+    if (AppState.packSortCol === col) {
+      AppState.packSortDir = AppState.packSortDir === 'desc' ? 'asc' : 'desc';
+    } else {
+      AppState.packSortCol = col;
+      AppState.packSortDir = 'desc';
+    }
+    this.render();
+  },
+
+  renderPackSortIndicator(col) {
+    if (AppState.packSortCol !== col) {
+      return `<span class="sort-icon-neutral">↕</span>`;
+    }
+    return `<span class="sort-icon-active">${AppState.packSortDir === 'desc' ? '↓' : '↑'}</span>`;
+  },
+
   renderPackSizeMatrix(data) {
-    const packs = data.pack_sizes_full || [];
+    let packs = [...(data.pack_sizes_full || [])];
+    const sortCol = AppState.packSortCol || 'cases';
+    const sortDir = AppState.packSortDir || 'desc';
+    const mult = sortDir === 'asc' ? 1 : -1;
+
+    packs.sort((a, b) => {
+      let valA = a[sortCol];
+      let valB = b[sortCol];
+      if (typeof valA === 'string') {
+        return (valA || '').localeCompare(valB || '') * mult;
+      }
+      return ((Number(valA) || 0) - (Number(valB) || 0)) * mult;
+    });
+
     const totalCases = packs.reduce((acc, p) => acc + (p.cases || 0), 0);
     const totalMRP = packs.reduce((acc, p) => acc + (p.mrp || 0), 0);
+    const totalBottles = packs.reduce((acc, p) => acc + (p.bottles || 0), 0);
 
-    return `
-      <div class="data-table-container">
+    const mobileCardsHTML = `
+      <div class="mobile-cards-view">
+        ${packs.length === 0 ? `
+          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No pack size records found</div>
+        ` : packs.map((p, idx) => {
+          const packName = p.size || p.pack_size || 'Unknown';
+          return `
+            <div class="mobile-entity-card">
+              <div class="mobile-card-header">
+                <div>
+                  <div class="mobile-card-title">${AppUtils.escapeHtml(packName)}</div>
+                  <div class="mobile-card-meta" style="margin-top:3px;">
+                    ${AppComponents.renderCategoryBadge(p.category)}
+                  </div>
+                </div>
+                <div class="mobile-card-stat">
+                  <div class="mobile-stat-primary">${AppUtils.formatNumber(p.cases)} cs</div>
+                  <div class="mobile-stat-secondary">${p.share_pct}% share</div>
+                </div>
+              </div>
+              <div class="mobile-card-metrics-grid" style="margin-top:0.6rem;">
+                <div>
+                  <span class="m-metric-label">Loose Bottles</span>
+                  <span class="m-metric-val">${AppUtils.formatInteger(p.bottles)} btls</span>
+                </div>
+                <div>
+                  <span class="m-metric-label">Volume Share</span>
+                  <span class="m-metric-val">${p.share_pct}%</span>
+                </div>
+                <div>
+                  <span class="m-metric-label">Total Turnover</span>
+                  <span class="m-metric-val" style="color:var(--accent-amber);">${AppUtils.formatCurrencyINR(p.mrp, true)}</span>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    const tableHTML = `
+      <div class="data-table-container desktop-table-view">
         <div class="data-table-wrapper">
           <table class="data-table">
             <thead>
               <tr>
                 <th style="width:36px;">#</th>
-                <th>Pack Format / Container Size</th>
-                <th>Category</th>
-                <th style="text-align:right;">Cases Moved</th>
-                <th style="text-align:right;">Loose Bottles</th>
-                <th style="text-align:right;">Volume Share</th>
-                <th style="text-align:right;">Total MRP (₹)</th>
+                <th class="sortable-th" data-action="sort-packs" data-col="size">Pack Format / Container Size ${this.renderPackSortIndicator('size')}</th>
+                <th class="sortable-th" data-action="sort-packs" data-col="category">Category ${this.renderPackSortIndicator('category')}</th>
+                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="cases">Cases Moved ${this.renderPackSortIndicator('cases')}</th>
+                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="bottles">Loose Bottles ${this.renderPackSortIndicator('bottles')}</th>
+                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="share_pct">Volume Share ${this.renderPackSortIndicator('share_pct')}</th>
+                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="mrp">Total MRP (₹) ${this.renderPackSortIndicator('mrp')}</th>
               </tr>
             </thead>
             <tbody>
@@ -437,9 +524,9 @@ const WorkspaceProducts = {
             </tbody>
             <tfoot>
               <tr style="background:var(--bg-elevated);font-weight:700;border-top:1px solid var(--border-strong);">
-                <td colspan="3" style="text-align:right;text-transform:uppercase;color:var(--text-muted);">Totals:</td>
+                <td colspan="3" style="text-align:right;text-transform:uppercase;color:var(--text-muted);">Totals (${packs.length} Sizes):</td>
                 <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(totalCases)}</td>
-                <td></td>
+                <td class="cell-num" style="text-align:right;color:var(--text-secondary);">${AppUtils.formatInteger(totalBottles)}</td>
                 <td></td>
                 <td class="cell-num" style="text-align:right;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(totalMRP)}</td>
               </tr>
@@ -448,6 +535,8 @@ const WorkspaceProducts = {
         </div>
       </div>
     `;
+
+    return mobileCardsHTML + tableHTML;
   },
 
   toggleBrandExpansion(brandName) {
@@ -478,7 +567,7 @@ const WorkspaceProducts = {
     if (container._delegatedProductListener) return;
     container._delegatedProductListener = true;
 
-    // Delegated click handler (Fix 5)
+    // Delegated click handler
     container.addEventListener('click', (e) => {
       const target = e.target.closest('[data-action]');
       if (!target) return;
@@ -497,8 +586,36 @@ const WorkspaceProducts = {
         window.inspectParty(target.dataset.name);
       } else if (action === 'sort') {
         WorkspaceProducts.setSort(target.dataset.col);
+      } else if (action === 'sort-packs') {
+        WorkspaceProducts.setPackSort(target.dataset.col);
       } else if (action === 'toggle-all-expansions') {
         WorkspaceProducts.toggleAllExpansions();
+      } else if (action === 'clear-search') {
+        AppState.productSearchQuery = '';
+        const inp = document.getElementById('products-search-input');
+        if (inp) {
+          inp.value = '';
+          const wrap = inp.closest('.search-box-wrap');
+          if (wrap) wrap.classList.remove('has-value');
+          inp.focus();
+        }
+        WorkspaceProducts.renderBrandMatrixResults();
+      } else if (action === 'view-brand-indents') {
+        e.preventDefault();
+        const bName = target.dataset.brand;
+        if (bName) {
+          AppState.indentSearchQuery = bName;
+          if (AppState.indentStatusTab === 'PICKLIST') {
+            AppState.indentStatusTab = 'ALL';
+          }
+          window.switchWorkspace('indents');
+        }
+      } else if (action === 'copy-picklist') {
+        const pickList = (AppState.movementData && AppState.movementData.pending_pick_list) || [];
+        const text = AppComponents.formatPickListText(pickList);
+        AppUtils.copyToClipboard(text, 'Warehouse floor pick-list copied');
+      } else if (action === 'print-picklist') {
+        window.print();
       }
     });
 
@@ -506,6 +623,10 @@ const WorkspaceProducts = {
     container.addEventListener('input', (e) => {
       if (e.target.id === 'products-search-input') {
         AppState.productSearchQuery = e.target.value;
+        const wrap = e.target.closest('.search-box-wrap');
+        if (wrap) {
+          wrap.classList.toggle('has-value', Boolean(e.target.value));
+        }
         clearTimeout(WorkspaceProducts._debounceTimer);
         WorkspaceProducts._debounceTimer = setTimeout(() => {
           WorkspaceProducts.renderBrandMatrixResults();

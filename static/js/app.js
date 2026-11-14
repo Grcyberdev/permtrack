@@ -16,13 +16,88 @@
     // 2. Bind Global Shortcuts & Document Listeners
     bindGlobalListeners();
 
-    // 3. Check Auth Status (Fix 6: do NOT fetch data or start WS until auth succeeds)
+    // 3. Restore state from URL hash if present
+    restoreStateFromUrlHash();
+    syncWorkspaceTabs();
+    syncCategoryFilterChips();
+
+    // 4. Check Auth Status (Fix 6: do NOT fetch data or start WS until auth succeeds)
     const isAuthed = await checkInitialAuth();
     if (isAuthed) {
       await refreshCurrentHorizon();
       initScraperWebSocket();
     }
   });
+
+  window.addEventListener('hashchange', () => {
+    if (restoreStateFromUrlHash()) {
+      syncWorkspaceTabs();
+      syncCategoryFilterChips();
+      window.refreshCurrentHorizon();
+    }
+  });
+
+  function syncStateToUrlHash() {
+    if (!AppState.isAuthenticated) return;
+    const p = new URLSearchParams();
+    if (AppState.activeWorkspace) p.set('ws', AppState.activeWorkspace);
+    if (AppState.horizonMode) p.set('mode', AppState.horizonMode);
+    if (AppState.categoryFilter && AppState.categoryFilter !== 'ALL') p.set('cat', AppState.categoryFilter);
+
+    if (AppState.horizonMode === 'range') {
+      if (AppState.customStartDate) p.set('start', AppState.customStartDate);
+      if (AppState.customEndDate) p.set('end', AppState.customEndDate);
+    } else if (AppState.anchorDate) {
+      p.set('date', AppState.anchorDate);
+    }
+
+    if (AppState.activeWorkspace === 'products' && AppState.productSubView && AppState.productSubView !== 'brands') {
+      p.set('sub', AppState.productSubView);
+    }
+
+    const newHash = '#' + p.toString();
+    if (window.location.hash !== newHash) {
+      history.replaceState(null, '', newHash);
+    }
+  }
+
+  function restoreStateFromUrlHash() {
+    const hash = window.location.hash.slice(1);
+    if (!hash) return false;
+    try {
+      const p = new URLSearchParams(hash);
+      const ws = p.get('ws');
+      const mode = p.get('mode');
+      const cat = p.get('cat');
+      const date = p.get('date');
+      const start = p.get('start');
+      const end = p.get('end');
+      const sub = p.get('sub');
+
+      if (['pulse', 'products', 'indents', 'parties', 'godown'].includes(ws)) {
+        AppState.activeWorkspace = ws;
+      }
+      if (['day', 'week', 'month', 'range'].includes(mode)) {
+        AppState.horizonMode = mode;
+      }
+      if (['ALL', 'BEER', 'IMFL', 'CS'].includes(cat)) {
+        AppState.categoryFilter = cat;
+      }
+      if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        AppState.anchorDate = date;
+      }
+      if (start && end && /^\d{4}-\d{2}-\d{2}$/.test(start) && /^\d{4}-\d{2}-\d{2}$/.test(end)) {
+        AppState.customStartDate = start;
+        AppState.customEndDate = end;
+      }
+      if (sub && ['brands', 'packs', 'picklist'].includes(sub)) {
+        AppState.productSubView = sub;
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
 
   function initTheme() {
     const savedTheme = localStorage.getItem('permtrack_theme') || 'dark';
@@ -162,7 +237,16 @@
       // Render Active Workspace
       renderActiveWorkspace();
 
-      if (ind) ind.innerText = 'Live';
+      // Persist state in URL hash
+      syncStateToUrlHash();
+
+      if (ind) {
+        ind.innerText = 'Live';
+        const syncBtn = document.getElementById('sync-console-btn');
+        if (syncBtn) {
+          syncBtn.title = `Assam State Excise Live Terminal • Last synced: ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+        }
+      }
       if (showLoadingToast) {
         AppUtils.showToast('Data refreshed successfully', 'success');
       }
@@ -237,16 +321,38 @@
     pdfLabel.innerText = `Download Daily PDF (${displayDate})`;
   }
 
+  function parseYMD(str) {
+    const parts = String(str || '').split('-').map(Number);
+    return { y: parts[0], m: parts[1] || 1, d: parts[2] || 1 };
+  }
+  function formatYMD(dt) {
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  function addDaysUTC(str, days) {
+    const p = parseYMD(str);
+    const dt = new Date(Date.UTC(p.y, p.m - 1, p.d + days));
+    return formatYMD(dt);
+  }
+  function addMonthsUTC(str, months) {
+    const p = parseYMD(str);
+    const dt = new Date(Date.UTC(p.y, p.m - 1 + months, 1));
+    return formatYMD(dt);
+  }
+
   window.setHorizonMode = function(mode) {
     AppState.horizonMode = mode;
     if (mode === 'day') {
       AppState.anchorDate = null;
     }
+    syncStateToUrlHash();
     window.refreshCurrentHorizon();
   };
 
   /**
-   * Smart Period Stepping (Fix 17: Clamped bounds, walk available_dates only for day, range shift by span+1)
+   * Smart Period Stepping with Pure UTC Date Math (No Timezone Drift)
    */
   window.stepPeriod = function(direction) {
     const data = AppState.movementData;
@@ -272,12 +378,11 @@
           return; // Clamped at bound
         }
       }
+      syncStateToUrlHash();
       window.refreshCurrentHorizon();
     } else if (mode === 'week') {
       const baseStr = AppState.anchorDate || h.end_date || h.start_date;
-      const dt = new Date(baseStr);
-      dt.setDate(dt.getDate() + (direction * 7));
-      const targetStr = dt.toISOString().slice(0, 10);
+      const targetStr = addDaysUTC(baseStr, direction * 7);
       const targetKey = targetStr.replace(/-/g, '');
       const earliestKey = avail[0];
       const latestKey = avail[avail.length - 1];
@@ -286,13 +391,11 @@
       if (targetKey > latestKey && direction > 0) return;
 
       AppState.anchorDate = targetStr;
+      syncStateToUrlHash();
       window.refreshCurrentHorizon();
     } else if (mode === 'month') {
       const baseStr = AppState.anchorDate || h.start_date;
-      const dt = new Date(baseStr);
-      dt.setDate(1);
-      dt.setMonth(dt.getMonth() + direction);
-      const targetStr = dt.toISOString().slice(0, 10);
+      const targetStr = addMonthsUTC(baseStr, direction);
       const targetYM = targetStr.slice(0, 7).replace('-', '');
       const earliestYM = avail[0].slice(0, 6);
       const latestYM = avail[avail.length - 1].slice(0, 6);
@@ -301,17 +404,19 @@
       if (targetYM > latestYM && direction > 0) return;
 
       AppState.anchorDate = targetStr;
+      syncStateToUrlHash();
       window.refreshCurrentHorizon();
     } else if (mode === 'range') {
       if (h.start_date && h.end_date) {
-        const dt1 = new Date(h.start_date);
-        const dt2 = new Date(h.end_date);
-        const span = Math.max(1, Math.round((dt2 - dt1) / (1000 * 60 * 60 * 24))) + 1;
+        const p1 = parseYMD(h.start_date);
+        const p2 = parseYMD(h.end_date);
+        const dt1 = Date.UTC(p1.y, p1.m - 1, p1.d);
+        const dt2 = Date.UTC(p2.y, p2.m - 1, p2.d);
+        const span = Math.max(1, Math.round((dt2 - dt1) / 86400000)) + 1;
         const shiftDays = span * direction;
-        dt1.setDate(dt1.getDate() + shiftDays);
-        dt2.setDate(dt2.getDate() + shiftDays);
-        AppState.customStartDate = dt1.toISOString().slice(0, 10);
-        AppState.customEndDate = dt2.toISOString().slice(0, 10);
+        AppState.customStartDate = addDaysUTC(h.start_date, shiftDays);
+        AppState.customEndDate = addDaysUTC(h.end_date, shiftDays);
+        syncStateToUrlHash();
         window.refreshCurrentHorizon();
       }
     }
@@ -320,6 +425,7 @@
   window.handleDayClick = function(dateKey) {
     AppState.horizonMode = 'day';
     AppState.anchorDate = AppUtils.formatDateKeyToInput(dateKey);
+    syncStateToUrlHash();
     window.refreshCurrentHorizon();
   };
 
@@ -468,10 +574,15 @@
       AppUtils.showToast('Please select both start and end date', 'warning');
       return;
     }
+    if (s > e) {
+      AppUtils.showToast('Start date must be before end date', 'warning');
+      return;
+    }
     AppState.horizonMode = 'range';
     AppState.customStartDate = s;
     AppState.customEndDate = e;
     closeDateRangeModal();
+    syncStateToUrlHash();
     window.refreshCurrentHorizon();
   };
 
@@ -658,6 +769,7 @@
           const now = Date.now();
           if (now - lastWsDataRefresh > 10000) {
             lastWsDataRefresh = now;
+            AppUtils.showToast('Live portal sync completed — refreshing terminal...', 'info');
             window.refreshCurrentHorizon(false);
           }
         }
@@ -685,13 +797,19 @@
    */
   window.setCategoryFilter = function(cat) {
     AppState.categoryFilter = cat;
+    window.syncCategoryFilterChips();
+    syncStateToUrlHash();
+    renderActiveWorkspace();
+  };
+
+  window.syncCategoryFilterChips = function() {
+    const cat = AppState.categoryFilter || 'ALL';
     document.querySelectorAll('.category-chips .chip-btn').forEach(b => {
       b.classList.toggle('active', b.getAttribute('data-cat') === cat);
     });
     document.querySelectorAll('.cat-interactive-card').forEach(b => {
       b.classList.toggle('active-filter', b.getAttribute('data-cat') === cat);
     });
-    renderActiveWorkspace();
   };
 
   /**
@@ -708,9 +826,12 @@
       AppState._godownMonthSwitchedFromDay = dayDateKey;
       AppState.horizonMode = 'month';
       AppState.anchorDate = dayDateKey ? AppUtils.formatDateKeyToInput(dayDateKey) : null;
+      syncStateToUrlHash();
       await window.refreshCurrentHorizon();
+      return;
     }
 
+    syncStateToUrlHash();
     renderActiveWorkspace();
   };
 
@@ -776,15 +897,18 @@
         </div>
       </div>
 
-      <div style="display:flex;gap:0.5rem;margin-bottom:1.5rem;">
-        <button class="action-btn" onclick="AppUtils.copyToClipboard('${AppUtils.escapeHtml(g.transitPass || g.permitNumber)}', 'Copied Pass #')">
-          Copy Pass #
+      <div style="display:flex;gap:0.5rem;margin-bottom:1.5rem;flex-wrap:wrap;">
+        <button class="action-btn" data-action="copy-pass" data-val="${AppUtils.escapeHtml(g.transitPass || g.permitNumber || '')}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>Copy Pass #</span>
         </button>
-        <button class="action-btn" onclick="AppUtils.copyToClipboard('${AppUtils.escapeHtml(g.vehicleNumber)}', 'Copied Vehicle #')">
-          Copy Vehicle #
+        <button class="action-btn" data-action="copy-vehicle" data-val="${AppUtils.escapeHtml(g.vehicleNumber || '')}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>Copy Vehicle #</span>
         </button>
-        <button class="action-btn" onclick="window.print();">
-          Print Slip
+        <button class="action-btn" data-action="print-slip" style="background:var(--accent-amber);color:#090B10;font-weight:700;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+          <span>Print Slip</span>
         </button>
       </div>
 
@@ -844,6 +968,17 @@
     subEl.innerText = `District: ${p.district || 'Assam'} • Cadence: ${p.cadence_status.toUpperCase()}`;
 
     bodyEl.innerHTML = `
+      <div style="display:flex;gap:0.5rem;margin-bottom:1.25rem;flex-wrap:wrap;">
+        <button class="action-btn" data-action="view-party-indents" data-party="${AppUtils.escapeHtml(p.name)}" style="background:var(--accent-amber);color:#090B10;font-weight:700;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span>View Retailer's Indents</span>
+        </button>
+        <button class="action-btn" data-action="copy-party-summary" data-party="${AppUtils.escapeHtml(p.name)}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>Copy Retailer Summary</span>
+        </button>
+      </div>
+
       <div class="drawer-section">
         <div class="drawer-section-title">Retailer Account Overview</div>
         <div class="detail-key-value-grid">
@@ -893,6 +1028,13 @@
     subEl.innerText = `Category: ${b.category} • Share: ${b.share_pct}% of bond volume`;
 
     bodyEl.innerHTML = `
+      <div style="display:flex;gap:0.5rem;margin-bottom:1.25rem;flex-wrap:wrap;">
+        <button class="action-btn" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" style="background:var(--accent-amber);color:#090B10;font-weight:700;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span>View Indents for Brand</span>
+        </button>
+      </div>
+
       <div class="drawer-section">
         <div class="drawer-section-title">Brand Movement Metrics</div>
         <div class="detail-key-value-grid">
@@ -934,6 +1076,16 @@
     window.openDrawer(false);
   };
 
+  window.openShortcutsModal = function() {
+    const modal = document.getElementById('shortcuts-modal');
+    if (modal) modal.classList.add('open');
+  };
+
+  window.closeShortcutsModal = function() {
+    const modal = document.getElementById('shortcuts-modal');
+    if (modal) modal.classList.remove('open');
+  };
+
   // Helper to focus active search input (Fix 29)
   function focusActiveSearch() {
     const ws = AppState.activeWorkspace;
@@ -958,6 +1110,66 @@
       }
     });
 
+    // Delegated listener for Inspector Drawer actions
+    const drawerEl = document.getElementById('slide-drawer');
+    if (drawerEl) {
+      drawerEl.addEventListener('click', (e) => {
+        const target = e.target.closest('[data-action]');
+        if (!target) return;
+        const action = target.dataset.action;
+
+        if (action === 'copy-pass') {
+          AppUtils.copyToClipboard(target.dataset.val, 'Copied Pass #');
+        } else if (action === 'copy-vehicle') {
+          AppUtils.copyToClipboard(target.dataset.val, 'Copied Vehicle #');
+        } else if (action === 'print-slip') {
+          document.body.classList.add('printing-slip');
+          window.print();
+          window.addEventListener('afterprint', () => document.body.classList.remove('printing-slip'), { once: true });
+        } else if (action === 'view-party-indents') {
+          const pName = target.dataset.party;
+          window.openDrawer(false);
+          AppState.indentSearchQuery = pName;
+          if (AppState.indentStatusTab === 'PICKLIST') {
+            AppState.indentStatusTab = 'ALL';
+          }
+          window.switchWorkspace('indents');
+        } else if (action === 'copy-party-summary') {
+          const p = AppState.drawerItem;
+          if (p) {
+            const h = (AppState.movementData && AppState.movementData.horizon) || {};
+            let text = `🏪 *BORGOHAIN ENTERPRISES — RETAILER STATEMENT*\n`;
+            text += `👤 *Retailer:* ${p.name}\n`;
+            text += `📍 *District:* ${p.district || 'Assam'}\n`;
+            text += `📅 *Period:* ${h.display_label || 'Current Period'}\n`;
+            text += `-----------------------------------------\n`;
+            text += `📦 *Total Volume Bought:* *${AppUtils.formatNumber(p.dispatched_cases)} cs*\n`;
+            text += `💰 *Turnover (MRP):* *${AppUtils.formatCurrencyINR(p.mrp)}*\n`;
+            if (p.pending_cases > 0) {
+              text += `⏳ *Pending in Bond:* *${AppUtils.formatNumber(p.pending_cases)} cs*\n`;
+            }
+            if (p.brands_bought && p.brands_bought.length > 0) {
+              text += `\n*Top Brands Bought:*\n`;
+              p.brands_bought.forEach((b, i) => {
+                text += `${i + 1}. ${b.name}: ${AppUtils.formatNumber(b.cases)} cs\n`;
+              });
+            }
+            text += `-----------------------------------------\n`;
+            text += `_Generated via PermTrack Enterprise Terminal_`;
+            AppUtils.copyToClipboard(text, 'Retailer summary copied to clipboard');
+          }
+        } else if (action === 'view-brand-indents') {
+          const bName = target.dataset.brand;
+          window.openDrawer(false);
+          AppState.indentSearchQuery = bName;
+          if (AppState.indentStatusTab === 'PICKLIST') {
+            AppState.indentStatusTab = 'ALL';
+          }
+          window.switchWorkspace('indents');
+        }
+      });
+    }
+
     window.addEventListener('keydown', (e) => {
       // 1. Allow ⌘K or Ctrl+K anytime to focus active search
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -980,6 +1192,9 @@
       if (e.key === '/') {
         e.preventDefault();
         focusActiveSearch();
+      } else if (e.key === '?') {
+        e.preventDefault();
+        window.openShortcutsModal();
       } else if (e.key === '[') {
         window.stepPeriod(-1);
       } else if (e.key === ']') {
@@ -998,6 +1213,7 @@
         window.closePeriodPicker();
         window.closeDateRangeModal();
         window.closeSyncModal();
+        window.closeShortcutsModal();
         window.closeExportDropdown();
       }
     });

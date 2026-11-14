@@ -23,6 +23,10 @@ const WorkspaceGodown = {
     ` : '';
 
     const series = data.daily_series || [];
+    const displayedSeries = AppState.godownVarianceOnly
+      ? series.filter(d => !d.is_closed && (d.godown_cases === null || d.godown_cases === undefined || Math.abs(d.difference || 0) >= 0.01))
+      : series;
+
     const totalPortalCases = series.reduce((acc, d) => acc + (d.cases || 0), 0);
     const hasAnyPhysical = series.some(d => d.godown_cases !== null && d.godown_cases !== undefined);
     const totalPhysicalCases = series.reduce((acc, d) => acc + (d.godown_cases !== null && d.godown_cases !== undefined ? Number(d.godown_cases) : 0), 0);
@@ -108,8 +112,12 @@ const WorkspaceGodown = {
           <div class="card-title" style="font-size:0.95rem;font-weight:700;">Physical vs Portal Case Reconciliation</div>
           <div class="card-subtitle" style="font-size:0.75rem;color:var(--text-muted);">Enter daily physical gate count. Press Enter to save and advance to next row.</div>
         </div>
-        <div style="display:flex;align-items:center;gap:0.5rem;">
-          <button class="action-btn" onclick="WorkspaceGodown.matchAllPortal()">
+        <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+          <label class="action-btn" style="cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px;font-size:0.75rem;">
+            <input type="checkbox" id="godown-variance-only-toggle" ${AppState.godownVarianceOnly ? 'checked' : ''} onchange="WorkspaceGodown.toggleVarianceOnly(this.checked)" style="accent-color:var(--accent-amber);" />
+            <span>Variance / Unmatched Only</span>
+          </label>
+          <button class="action-btn" id="match-all-portal-btn" onclick="WorkspaceGodown.matchAllPortal()">
             Match All to Portal
           </button>
         </div>
@@ -133,18 +141,22 @@ const WorkspaceGodown = {
     // 3. Mobile Cards View (< 768px)
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${series.length === 0 ? `
-          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No calendar days in this horizon</div>
-        ` : series.map((d, idx) => {
+        ${displayedSeries.length === 0 ? `
+          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No calendar days matching filter</div>
+        ` : displayedSeries.map((d, idx) => {
           const varBadge = renderVarianceBadge(d.difference);
           const initVal = (d.godown_cases !== null && d.godown_cases !== undefined) ? String(d.godown_cases) : '';
+          const metaStr = (d.updated_by || d.updated_at)
+            ? `<div class="godown-updated-meta" id="godown-mobile-meta-${d.date_key}">Updated by ${AppUtils.escapeHtml(d.updated_by || 'User')}${d.updated_at ? ' • ' + AppUtils.escapeHtml(d.updated_at.slice(0, 16)) : ''}</div>`
+            : `<div class="godown-updated-meta" id="godown-mobile-meta-${d.date_key}" style="display:none;"></div>`;
 
           return `
             <div class="mobile-entity-card">
               <div class="mobile-card-header">
                 <div>
                   <div class="mobile-card-title">${AppUtils.escapeHtml(d.date_str)}</div>
-                  <div class="mobile-card-meta">
+                  ${metaStr}
+                  <div class="mobile-card-meta" style="margin-top:2px;">
                     <span style="color:var(--text-secondary);">${AppUtils.escapeHtml(d.day)}</span>
                     <span class="pack-pill">${d.is_closed ? 'Closed' : 'Operating'}</span>
                   </div>
@@ -222,15 +234,21 @@ const WorkspaceGodown = {
               </tr>
             </thead>
             <tbody>
-              ${series.length === 0 ? `
-                <tr><td colspan="10" style="text-align:center;padding:3rem;color:var(--text-muted);">No calendar days in this horizon</td></tr>
-              ` : series.map((d, idx) => {
+              ${displayedSeries.length === 0 ? `
+                <tr><td colspan="10" style="text-align:center;padding:3rem;color:var(--text-muted);">No calendar days matching filter</td></tr>
+              ` : displayedSeries.map((d, idx) => {
                 const varBadge = renderVarianceBadge(d.difference);
                 const initVal = (d.godown_cases !== null && d.godown_cases !== undefined) ? String(d.godown_cases) : '';
+                const metaStr = (d.updated_by || d.updated_at)
+                  ? `<div class="godown-updated-meta" id="godown-meta-${d.date_key}">Updated by ${AppUtils.escapeHtml(d.updated_by || 'User')}${d.updated_at ? ' • ' + AppUtils.escapeHtml(d.updated_at.slice(0, 16)) : ''}</div>`
+                  : `<div class="godown-updated-meta" id="godown-meta-${d.date_key}" style="display:none;"></div>`;
 
                 return `
                   <tr id="godown-row-${d.date_key}">
-                    <td class="num-tabular" style="font-weight:700;">${AppUtils.escapeHtml(d.date_str)}</td>
+                    <td class="num-tabular">
+                      <div style="font-weight:700;">${AppUtils.escapeHtml(d.date_str)}</div>
+                      ${metaStr}
+                    </td>
                     <td style="color:var(--text-secondary);">${AppUtils.escapeHtml(d.day)}</td>
                     <td>
                       ${d.is_closed
@@ -324,6 +342,11 @@ const WorkspaceGodown = {
       return;
     }
 
+    // In-flight guard to prevent duplicate concurrent POSTs between Enter and blur
+    this._savingKeys = this._savingKeys || new Set();
+    if (this._savingKeys.has(dateKey)) return;
+    this._savingKeys.add(dateKey);
+
     try {
       // Fix 1: Call AppAPI.saveGodownEntry
       await AppAPI.saveGodownEntry(dateKey, casesVal, '');
@@ -345,8 +368,10 @@ const WorkspaceGodown = {
         if (row) {
           row.godown_cases = casesVal;
           row.difference = casesVal !== null ? (casesVal - (row.cases || 0)) : null;
+          row.updated_by = (AppState.user && (AppState.user.name || AppState.user.username)) || 'User';
+          row.updated_at = new Date().toISOString();
 
-          // Update variance badge in place (no full re-render)
+          // Update variance badge & metadata in place (no full re-render)
           this.updateRowVarianceInPlace(dateKey, row);
         }
       }
@@ -356,6 +381,8 @@ const WorkspaceGodown = {
       this.updateTopCardsInPlace();
     } catch (e) {
       AppUtils.showToast('Failed to save godown count: ' + e.message, 'danger');
+    } finally {
+      this._savingKeys.delete(dateKey);
     }
   },
 
@@ -378,6 +405,22 @@ const WorkspaceGodown = {
 
     const mEl = document.getElementById(`godown-mobile-variance-${dateKey}`);
     if (mEl) mEl.innerHTML = renderBadge(row.difference);
+
+    const metaStr = (row.updated_by || row.updated_at)
+      ? `Updated by ${AppUtils.escapeHtml(row.updated_by || 'User')}${row.updated_at ? ' • ' + AppUtils.escapeHtml(row.updated_at.slice(0, 16)) : ''}`
+      : '';
+
+    const dMeta = document.getElementById(`godown-meta-${dateKey}`);
+    if (dMeta && metaStr) {
+      dMeta.innerText = metaStr;
+      dMeta.style.display = 'block';
+    }
+
+    const mMeta = document.getElementById(`godown-mobile-meta-${dateKey}`);
+    if (mMeta && metaStr) {
+      mMeta.innerText = metaStr;
+      mMeta.style.display = 'block';
+    }
   },
 
   updateSummaryFromDailySeries() {
@@ -475,21 +518,34 @@ const WorkspaceGodown = {
     }
   },
 
-  // Fix 1: Count failures, show real error toast if any fail, update state only on confirmed save
+  // Fix 1: Batch match with bounded concurrency and button loading state
   async matchAllPortal() {
     const data = AppState.movementData;
     if (!data || !data.daily_series) return;
     if (!confirm('Match all operating days to portal dispatched counts?')) return;
 
+    const btn = document.getElementById('match-all-portal-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerText = 'Matching...';
+    }
+
     let successCount = 0;
     let failCount = 0;
+    const daysToMatch = data.daily_series.filter(d => !d.is_closed);
 
-    for (const d of data.daily_series) {
-      if (!d.is_closed) {
+    // Bounded concurrency pool (4 workers)
+    const concurrency = 4;
+    let index = 0;
+    const worker = async () => {
+      while (index < daysToMatch.length) {
+        const d = daysToMatch[index++];
         try {
           await AppAPI.saveGodownEntry(d.date_key, d.cases, 'Batch matched to portal');
           d.godown_cases = d.cases;
           d.difference = 0.0;
+          d.updated_by = (AppState.user && (AppState.user.name || AppState.user.username)) || 'Portal Match';
+          d.updated_at = new Date().toISOString();
           successCount++;
 
           const inpD = document.getElementById(`godown-input-${d.date_key}`);
@@ -501,16 +557,30 @@ const WorkspaceGodown = {
           failCount++;
         }
       }
-    }
+    };
 
-    if (failCount > 0) {
-      AppUtils.showToast(`Matched ${successCount} days, but ${failCount} failed to save`, 'danger');
-    } else {
-      AppUtils.showToast(`All ${successCount} operating days matched to portal counts`, 'success');
-    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, daysToMatch.length) }, worker));
 
-    this.updateSummaryFromDailySeries();
-    this.updateTopCardsInPlace();
+      if (failCount > 0) {
+        AppUtils.showToast(`Matched ${successCount} days, but ${failCount} failed to save`, 'danger');
+      } else {
+        AppUtils.showToast(`All ${successCount} operating days matched to portal counts`, 'success');
+      }
+
+      this.updateSummaryFromDailySeries();
+      this.updateTopCardsInPlace();
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.innerText = 'Match All to Portal';
+      }
+    }
+  },
+
+  toggleVarianceOnly(checked) {
+    AppState.godownVarianceOnly = Boolean(checked);
+    this.render();
   }
 };
 

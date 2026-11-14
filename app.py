@@ -1581,6 +1581,8 @@ async def get_movement_analytics(
             "permits_count": 0,
             "pending_count": 0,
             "godown_cases": recon_data.get(dk, {}).get("godown_cases"),
+            "updated_at": recon_data.get(dk, {}).get("updated_at"),
+            "updated_by": recon_data.get(dk, {}).get("updated_by"),
             "difference": None,
             "is_closed": True
         }
@@ -1605,6 +1607,8 @@ async def get_movement_analytics(
     pack_map: Dict[str, Dict[str, Any]] = {}
     party_map: Dict[str, Dict[str, Any]] = {}
     permits_set = set()
+    cat_permits_sets = {"BEER": set(), "IMFL": set(), "CS": set()}
+    cat_pending_permits_sets = {"BEER": set(), "IMFL": set(), "CS": set()}
 
     for rec, eff_k in completed_in_horizon:
         c = float(rec.get("Cases") or 0)
@@ -1632,6 +1636,8 @@ async def get_movement_analytics(
         p_id = rec.get("Permit Number") or rec.get("Transit Pass") or rec.get("Indent Number")
         if p_id:
             permits_set.add(p_id)
+            if cat in cat_permits_sets:
+                cat_permits_sets[cat].add(p_id)
 
         # Update daily series
         if eff_k in daily_series_map:
@@ -1661,7 +1667,6 @@ async def get_movement_analytics(
             cb["mrp"] += mrp_val
             cb["bulk_litres"] += bl_val
             cb["lpl"] += lpl_val
-            cb["permits"] += 1
 
         # Update brand map
         if b_name not in brand_map:
@@ -1777,6 +1782,8 @@ async def get_movement_analytics(
         p_id = prec.get("Permit Number") or prec.get("Indent Number")
         if p_id:
             pending_permits_set.add(p_id)
+            if cat in cat_pending_permits_sets:
+                cat_pending_permits_sets[cat].add(p_id)
 
         if cat in cat_breakdown:
             cat_breakdown[cat]["pending_cases"] += tot_eq
@@ -1886,6 +1893,9 @@ async def get_movement_analytics(
 
     # Finalize category breakdown
     for cat_k, cinfo in cat_breakdown.items():
+        cinfo["permits"] = len(cat_permits_sets.get(cat_k, set()))
+        cinfo["dispatched_permits"] = len(cat_permits_sets.get(cat_k, set()))
+        cinfo["pending_permits"] = len(cat_pending_permits_sets.get(cat_k, set()))
         cinfo["cases"] = round(cinfo["cases"], 2)
         cinfo["cases_only"] = round(cinfo["cases_only"], 2)
         cinfo["pending_cases"] = round(cinfo["pending_cases"], 2)
