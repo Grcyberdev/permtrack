@@ -30,3 +30,4 @@ scripts/sync_october_state.py
 # Local Cookies & Sessions
 cookies.txt
 scratch/
+config/truck_endorsements_cache.json

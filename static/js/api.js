@@ -171,7 +171,7 @@ const AppAPI = {
     }
   },
 
-  async updateTruckStatus(sheetName, truckNumber, endorsementDate, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null) {
+  async updateTruckStatus(sheetName, truckNumber, endorsementDate, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null, rowIndex = null, supplier = null) {
     const payload = {
       sheet_name: sheetName,
       truck_number: truckNumber,
@@ -179,7 +179,9 @@ const AppAPI = {
       new_status: newStatus,
       date_arrived: dateArrived,
       date_completed: dateCompleted,
-      incident_note: incidentNote
+      incident_note: incidentNote,
+      row_index: rowIndex,
+      supplier: supplier
     };
     const resp = await this.fetchWithAuth('/api/trucks/update-status', {
       method: 'POST',

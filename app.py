@@ -5,6 +5,8 @@ import glob
 import asyncio
 import argparse
 import re
+import threading
+import tempfile
 from typing import Optional, Dict, Any, List, Tuple, Set
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
@@ -574,6 +576,7 @@ async def get_backups(request: Request):
     )
 
 GODOWN_RECON_FILE = "godown_reconciliation.json"
+_GODOWN_LOCK = threading.Lock()
 
 def normalize_recon_date_key(key: Any) -> str:
     """
@@ -1108,7 +1111,8 @@ async def get_godown_monthly_summary(request: Request):
             "difference": difference,
             "is_closed": is_closed,
             "updated_at": updated_at,
-            "updated_by": updated_by
+            "updated_by": updated_by,
+            "note": recon_entry.get("note")
         })
 
     # Compute cumulative totals and prepare enriched multi-dimensional rankings
@@ -1316,38 +1320,58 @@ async def save_godown_reconciliation(request: Request):
     config_dir = automation_utils.get_data_dir()
     os.makedirs(config_dir, exist_ok=True)
     filepath = os.path.join(config_dir, GODOWN_RECON_FILE)
-    recon_data = load_normalized_godown_recon(config_dir)
-            
-    if val is None or str(val).strip() == "":
-        recon_data.pop(date_key, None)
-        if raw_date_key != date_key:
-            recon_data.pop(raw_date_key, None)
-    else:
-        try:
-            val_float = float(val)
-            recon_data[date_key] = {
-                "godown_cases": val_float,
-                "updated_at": get_now_ist().strftime("%d-%b-%Y %I:%M %p"),
-                "updated_by": user.get("name") or user.get("username") or "Supervisor"
-            }
+
+    with _GODOWN_LOCK:
+        recon_data = load_normalized_godown_recon(config_dir)
+                
+        if val is None or str(val).strip() == "":
+            recon_data.pop(date_key, None)
             if raw_date_key != date_key:
                 recon_data.pop(raw_date_key, None)
-        except ValueError:
-            return JSONResponse(status_code=400, content={"error": "Invalid godown cases number"})
-            
-    try:
-        tmp_filepath = f"{filepath}.tmp.{os.getpid()}"
-        with open(tmp_filepath, "w", encoding="utf-8") as f:
-            json.dump(recon_data, f, indent=2)
-        os.replace(tmp_filepath, filepath)
-        _MOVEMENT_RESPONSE_CACHE.clear()
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": f"Failed to save reconciliation: {e}"})
+        else:
+            try:
+                val_float = float(val)
+                entry = {
+                    "godown_cases": val_float,
+                    "updated_at": get_now_ist().strftime("%d-%b-%Y %I:%M %p"),
+                    "updated_by": user.get("name") or user.get("username") or "Supervisor"
+                }
+                if "note" in body:
+                    note_str = str(body.get("note") or "").strip()
+                    if note_str:
+                        entry["note"] = note_str
+                elif date_key in recon_data and recon_data[date_key].get("note"):
+                    entry["note"] = recon_data[date_key]["note"]
+
+                recon_data[date_key] = entry
+                if raw_date_key != date_key:
+                    recon_data.pop(raw_date_key, None)
+            except ValueError:
+                return JSONResponse(status_code=400, content={"error": "Invalid godown cases number"})
+                
+        try:
+            fd, tmp_filepath = tempfile.mkstemp(dir=config_dir, prefix=".tmp_godown_", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(recon_data, f, indent=2)
+                os.replace(tmp_filepath, filepath)
+            except Exception:
+                if os.path.exists(tmp_filepath):
+                    try:
+                        os.remove(tmp_filepath)
+                    except Exception:
+                        pass
+                raise
+            _MOVEMENT_RESPONSE_CACHE.clear()
+        except Exception as e:
+            return JSONResponse(status_code=500, content={"error": f"Failed to save reconciliation: {e}"})
+        
+        saved_entry = recon_data.get(date_key)
         
     return JSONResponse(content={
         "status": "success",
         "date_key": date_key,
-        "entry": recon_data.get(date_key)
+        "entry": saved_entry
     })
 
 _MOVEMENT_RESPONSE_CACHE: Dict[Tuple, bytes] = {}
@@ -1638,6 +1662,7 @@ def _compute_movement_analytics_sync(
             "godown_cases": recon_data.get(dk, {}).get("godown_cases"),
             "updated_at": recon_data.get(dk, {}).get("updated_at"),
             "updated_by": recon_data.get(dk, {}).get("updated_by"),
+            "note": recon_data.get(dk, {}).get("note"),
             "difference": None,
             "is_closed": True
         }
@@ -2935,6 +2960,8 @@ async def update_truck_status_endpoint(request: Request):
         date_arrived = payload.get("date_arrived")
         date_completed = payload.get("date_completed")
         incident_note = payload.get("incident_note")
+        row_index = payload.get("row_index")
+        supplier = payload.get("supplier")
 
         if not truck_number or not new_status:
             return JSONResponse(status_code=400, content={"error": "truck_number and new_status are required"})
@@ -2947,7 +2974,9 @@ async def update_truck_status_endpoint(request: Request):
             new_status=new_status,
             date_arrived=date_arrived,
             date_completed=date_completed,
-            incident_note=incident_note
+            incident_note=incident_note,
+            row_index=row_index,
+            supplier=supplier
         )
         return JSONResponse(content={"status": "success", "data": res})
     except Exception as e:

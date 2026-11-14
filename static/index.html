@@ -18,7 +18,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261114_04">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261114_05">
 </head>
 <body>
   <div id="top-loading-bar" class="top-loading-bar" aria-hidden="true"></div>
@@ -322,6 +322,60 @@
     </div>
   </div>
 
+  <!-- Godown Audit Note Modal -->
+  <div id="godown-note-modal" class="modal-dialog-backdrop">
+    <div class="modal-dialog-surface" style="max-width:440px;width:95%;">
+      <div class="modal-dialog-header">
+        <div>
+          <span class="modal-dialog-title" id="godown-note-modal-title">Audit Note</span>
+          <div style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;" id="godown-note-modal-sub">Document physical stock audit variances</div>
+        </div>
+        <button class="modal-close-btn" onclick="WorkspaceGodown.closeNoteModal()">✕</button>
+      </div>
+      <div style="padding:1.25rem;">
+        <label style="font-size:0.75rem;text-transform:uppercase;color:var(--text-muted);font-weight:600;display:block;margin-bottom:6px;">Variance Reason / Supervisor Note</label>
+        <textarea id="godown-note-modal-textarea" class="search-input" rows="3" style="width:100%;resize:vertical;font-family:inherit;font-size:0.85rem;line-height:1.4;padding:8px 10px;" placeholder="e.g. 5 cases transit breakage, pending excise challan, warehouse recount..."></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:1rem;">
+          <button class="action-btn" onclick="WorkspaceGodown.closeNoteModal()">Cancel</button>
+          <button class="action-btn" onclick="WorkspaceGodown.saveNoteFromModal()" style="background:var(--accent-amber);color:#090B10;font-weight:700;">Save Note</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Truck Incident / Delay Modal -->
+  <div id="truck-incident-modal" class="modal-dialog-backdrop">
+    <div class="modal-dialog-surface" style="max-width:480px;width:95%;">
+      <div class="modal-dialog-header">
+        <div>
+          <span class="modal-dialog-title" id="truck-incident-modal-title">Incident / Delay Note</span>
+          <div style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;" id="truck-incident-modal-sub">Log logistics delay or exception note</div>
+        </div>
+        <button class="modal-close-btn" onclick="WorkspaceTrucks.closeIncidentModal()">✕</button>
+      </div>
+      <div style="padding:1.25rem;">
+        <div style="font-size:0.75rem;text-transform:uppercase;color:var(--text-muted);font-weight:600;margin-bottom:6px;">Quick Presets</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:1rem;">
+          <button type="button" class="action-btn incident-preset-chip" onclick="WorkspaceTrucks.setIncidentPreset('Stuck at Border')">Stuck at Border</button>
+          <button type="button" class="action-btn incident-preset-chip" onclick="WorkspaceTrucks.setIncidentPreset('Vehicle Breakdown')">Vehicle Breakdown</button>
+          <button type="button" class="action-btn incident-preset-chip" onclick="WorkspaceTrucks.setIncidentPreset('Driver Unreachable')">Driver Unreachable</button>
+          <button type="button" class="action-btn incident-preset-chip" onclick="WorkspaceTrucks.setIncidentPreset('Permit Verification Delay')">Permit Delay</button>
+          <button type="button" class="action-btn incident-preset-chip" onclick="WorkspaceTrucks.setIncidentPreset('Weather / Road Block')">Road Block</button>
+          <button type="button" class="action-btn incident-preset-chip" onclick="WorkspaceTrucks.setIncidentPreset('Damage / Leakage Reported')">Damage Reported</button>
+        </div>
+        <label style="font-size:0.75rem;text-transform:uppercase;color:var(--text-muted);font-weight:600;display:block;margin-bottom:6px;">Incident Description</label>
+        <textarea id="truck-incident-modal-textarea" class="search-input" rows="3" style="width:100%;resize:vertical;font-family:inherit;font-size:0.85rem;line-height:1.4;padding:8px 10px;" placeholder="Describe vehicle breakdown, border hold, driver status, or route issues..."></textarea>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:1.25rem;">
+          <button class="action-btn" onclick="WorkspaceTrucks.clearIncidentFromModal()" style="color:var(--status-danger);border-color:rgba(239,68,68,0.3);">Clear Incident</button>
+          <div style="display:flex;gap:8px;">
+            <button class="action-btn" onclick="WorkspaceTrucks.closeIncidentModal()">Cancel</button>
+            <button class="action-btn" onclick="WorkspaceTrucks.saveIncidentFromModal()" style="background:var(--accent-amber);color:#090B10;font-weight:700;">Save Incident</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Authentication Modal Overlay -->
   <div id="auth-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);backdrop-filter:blur(8px);z-index:200;align-items:center;justify-content:center;">
     <div class="modal-dialog-surface" style="max-width:380px;">
@@ -354,18 +408,18 @@
   <div id="toast-container" class="toast-container"></div>
 
   <!-- Modular Frontend Architecture Scripts -->
-  <script src="/static/js/state.js?v=20261114_04"></script>
-  <script src="/static/js/utils.js?v=20261114_04"></script>
-  <script src="/static/js/api.js?v=20261114_04"></script>
-  <script src="/static/js/components.js?v=20261114_04"></script>
-  <script src="/static/js/workspace-pulse.js?v=20261114_04"></script>
-  <script src="/static/js/workspace-products.js?v=20261114_04"></script>
-  <script src="/static/js/workspace-indents.js?v=20261114_04"></script>
-  <script src="/static/js/workspace-parties.js?v=20261114_04"></script>
-  <script src="/static/js/workspace-godown.js?v=20261114_04"></script>
-  <script src="/static/js/workspace-trucks.js?v=20261114_04"></script>
-  <script src="/static/js/exports.js?v=20261114_04"></script>
-  <script src="/static/js/app.js?v=20261114_04"></script>
+  <script src="/static/js/state.js?v=20261114_05"></script>
+  <script src="/static/js/utils.js?v=20261114_05"></script>
+  <script src="/static/js/api.js?v=20261114_05"></script>
+  <script src="/static/js/components.js?v=20261114_05"></script>
+  <script src="/static/js/workspace-pulse.js?v=20261114_05"></script>
+  <script src="/static/js/workspace-products.js?v=20261114_05"></script>
+  <script src="/static/js/workspace-indents.js?v=20261114_05"></script>
+  <script src="/static/js/workspace-parties.js?v=20261114_05"></script>
+  <script src="/static/js/workspace-godown.js?v=20261114_05"></script>
+  <script src="/static/js/workspace-trucks.js?v=20261114_05"></script>
+  <script src="/static/js/exports.js?v=20261114_05"></script>
+  <script src="/static/js/app.js?v=20261114_05"></script>
 
 </body>
 </html>

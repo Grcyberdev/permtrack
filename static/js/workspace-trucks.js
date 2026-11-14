@@ -6,6 +6,10 @@ const WorkspaceTrucks = {
   _debounceTimer: null,
   _isSyncingSales: false,
   _updatingTruckId: null,
+  _sortCol: 'endorsed',
+  _sortDir: 'desc',
+  _displayLimit: 50,
+  _activeIncidentTruckId: null,
 
   async render() {
     const container = document.getElementById('workspace-trucks-content');
@@ -49,28 +53,36 @@ const WorkspaceTrucks = {
       ? rawTrucks
       : rawTrucks.filter(t => t.category === catFilter || (catFilter === 'IMFL' && t.bond_type === 'IMFL' && t.category !== 'BEER'));
 
-    // Compute category-scoped KPIs so KPI cards & tabs match active categoryFilter
-    let kpis = data.kpis || {};
-    if (catFilter !== 'ALL') {
-      const u = catTrucks.filter(t => (t.status || '').toLowerCase() === 'unloading');
-      const no = catTrucks.filter(t => (t.status || '').toLowerCase() === 'not opened');
-      const it = catTrucks.filter(t => (t.status || '').toLowerCase() === 'not arrived' && !t.is_incident);
-      const inc = catTrucks.filter(t => t.is_incident);
-      const comp = catTrucks.filter(t => (t.status || '').toLowerCase() === 'completed');
-      kpis = {
-        unloading_count: u.length,
-        unloading_cases: u.reduce((s, t) => s + (t.total_quantity || 0), 0),
-        not_opened_count: no.length,
-        not_opened_cases: no.reduce((s, t) => s + (t.total_quantity || 0), 0),
-        in_transit_count: it.length,
-        in_transit_cases: it.reduce((s, t) => s + (t.total_quantity || 0), 0),
-        incident_count: inc.length,
-        incident_cases: inc.reduce((s, t) => s + (t.total_quantity || 0), 0),
-        completed_count: comp.length,
-        completed_cases: comp.reduce((s, t) => s + (t.total_quantity || 0), 0),
-        total_trucks: catTrucks.length
-      };
-    }
+    // Always compute KPIs directly from current catTrucks so optimistic updates immediately reflect
+    const u = catTrucks.filter(t => (t.status || '').toLowerCase() === 'unloading');
+    const no = catTrucks.filter(t => (t.status || '').toLowerCase() === 'not opened');
+    const it = catTrucks.filter(t => (t.status || '').toLowerCase() === 'not arrived' && !t.is_incident);
+    const inc = catTrucks.filter(t => t.is_incident);
+    const comp = catTrucks.filter(t => (t.status || '').toLowerCase() === 'completed');
+    const kpis = {
+      unloading_count: u.length,
+      unloading_cases: u.reduce((s, t) => s + (t.total_quantity || 0), 0),
+      not_opened_count: no.length,
+      not_opened_cases: no.reduce((s, t) => s + (t.total_quantity || 0), 0),
+      in_transit_count: it.length,
+      in_transit_cases: it.reduce((s, t) => s + (t.total_quantity || 0), 0),
+      incident_count: inc.length,
+      incident_cases: inc.reduce((s, t) => s + (t.total_quantity || 0), 0),
+      completed_count: comp.length,
+      completed_cases: comp.reduce((s, t) => s + (t.total_quantity || 0), 0),
+      total_trucks: catTrucks.length
+    };
+
+    // Warnings notice from Google Sheets fetch (if any)
+    const warningsHTML = (data.warnings && data.warnings.length > 0) ? `
+      <div class="banner-notice banner-warning" style="margin-bottom:1rem;display:flex;align-items:center;justify-content:space-between;padding:0.6rem 1rem;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.25);border-radius:var(--radius-sm);font-size:0.8rem;color:var(--accent-amber);">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span>⚠️</span>
+          <span>Google Sheets Notice: ${data.warnings.length} row(s) had unparsed dates or non-standard formatting.</span>
+        </div>
+        <button class="action-btn" style="padding:2px 8px;font-size:0.75rem;" onclick="this.parentElement.remove()">Dismiss</button>
+      </div>
+    ` : '';
 
     // 1. Top Executive KPI Cards (6 Cards)
     const kpisHTML = `
@@ -164,7 +176,7 @@ const WorkspaceTrucks = {
     `;
 
     // 2. Status Navigation Tabs
-    const currentTab = AppState.truckStatusTab || 'ALL';
+    const currentTab = AppState.truckStatusTab || 'ACTIVE';
     const activeTrucksCount = (kpis.unloading_count || 0) + (kpis.not_opened_count || 0) + (kpis.in_transit_count || 0) + (kpis.incident_count || 0);
     const tabsHTML = `
       <div class="ledger-status-tabs" style="margin-bottom:1rem;">
@@ -178,7 +190,10 @@ const WorkspaceTrucks = {
           At Gate (${kpis.not_opened_count || 0})
         </button>
         <button class="ledger-tab-btn ${currentTab === 'NOT ARRIVED' ? 'active' : ''}" data-status="NOT ARRIVED" onclick="WorkspaceTrucks.setStatusTab('NOT ARRIVED')">
-          In Transit (${(kpis.in_transit_count || 0) + (kpis.incident_count || 0)})
+          In Transit (${kpis.in_transit_count || 0})
+        </button>
+        <button class="ledger-tab-btn ${currentTab === 'INCIDENTS' ? 'active' : ''}" data-status="INCIDENTS" onclick="WorkspaceTrucks.setStatusTab('INCIDENTS')" style="${(kpis.incident_count || 0) > 0 ? 'border-color:#ef4444;color:#ef4444;' : ''}">
+          ⚠️ Incidents (${kpis.incident_count || 0})
         </button>
         <button class="ledger-tab-btn ${currentTab === 'COMPLETED' ? 'active' : ''}" data-status="COMPLETED" onclick="WorkspaceTrucks.setStatusTab('COMPLETED')">
           Completed (${kpis.completed_count || 0})
@@ -189,7 +204,7 @@ const WorkspaceTrucks = {
       </div>
     `;
 
-    // 3. Toolbar (Search, Refresh, Sync Sales Sheet)
+    // 3. Toolbar (Search, Refresh, Sync Sales Sheet, Copy Bulletin, Export CSV)
     const toolbarHTML = `
       <div class="table-toolbar">
         <div class="search-box-wrap ${AppState.truckSearchQuery ? 'has-value' : ''}">
@@ -212,6 +227,14 @@ const WorkspaceTrucks = {
           <span class="table-stats-badge" id="trucks-stats-badge">
             0 Trucks
           </span>
+          <button class="action-btn" onclick="WorkspaceTrucks.copyFleetSummary()" title="Copy WhatsApp Yard Fleet Bulletin">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span class="desktop-only-text">Copy Bulletin</span>
+          </button>
+          <button class="action-btn" onclick="WorkspaceTrucks.exportFleetCSV()" title="Export Filtered Trucks to CSV">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span class="desktop-only-text">Export CSV</span>
+          </button>
           <button class="action-btn" onclick="WorkspaceTrucks.refreshFleet()" title="Fetch Fresh Endorsements from Sheet">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             <span class="desktop-only-text">Refresh Fleet</span>
@@ -225,7 +248,7 @@ const WorkspaceTrucks = {
       <div id="trucks-results-container"></div>
     `;
 
-    container.innerHTML = kpisHTML + tabsHTML + toolbarHTML;
+    container.innerHTML = warningsHTML + kpisHTML + tabsHTML + toolbarHTML;
     this.attachDelegatedListeners(container);
     this.renderResults();
   },
@@ -242,9 +265,11 @@ const WorkspaceTrucks = {
       ? rawTrucks
       : rawTrucks.filter(t => t.category === catFilter || (catFilter === 'IMFL' && t.bond_type === 'IMFL' && t.category !== 'BEER'));
 
-    const currentTab = AppState.truckStatusTab || 'ALL';
+    const currentTab = AppState.truckStatusTab || 'ACTIVE';
     if (currentTab === 'ACTIVE') {
       filteredTrucks = filteredTrucks.filter(t => (t.status || '').toLowerCase() !== 'completed');
+    } else if (currentTab === 'INCIDENTS') {
+      filteredTrucks = filteredTrucks.filter(t => t.is_incident);
     } else if (currentTab !== 'ALL') {
       filteredTrucks = filteredTrucks.filter(t => (t.status || '').toUpperCase() === currentTab);
     }
@@ -267,14 +292,47 @@ const WorkspaceTrucks = {
       });
     }
 
+    // Column Sorting
+    const sortCol = this._sortCol || 'endorsed';
+    const sortDir = this._sortDir === 'asc' ? 1 : -1;
+    filteredTrucks.sort((a, b) => {
+      let va, vb;
+      if (sortCol === 'endorsed') {
+        va = this.parseTruckDate(a.endorsement_date);
+        vb = this.parseTruckDate(b.endorsement_date);
+        return (va - vb) * sortDir;
+      } else if (sortCol === 'truck') {
+        va = (a.truck_number || '').toLowerCase();
+        vb = (b.truck_number || '').toLowerCase();
+        return va.localeCompare(vb) * sortDir;
+      } else if (sortCol === 'supplier') {
+        va = (a.supplier || '').toLowerCase();
+        vb = (b.supplier || '').toLowerCase();
+        return va.localeCompare(vb) * sortDir;
+      } else if (sortCol === 'cases') {
+        va = a.total_quantity || 0;
+        vb = b.total_quantity || 0;
+        return (va - vb) * sortDir;
+      } else if (sortCol === 'status') {
+        va = (a.status || '').toLowerCase();
+        vb = (b.status || '').toLowerCase();
+        return va.localeCompare(vb) * sortDir;
+      }
+      return 0;
+    });
+
+    const totalMatching = filteredTrucks.length;
+    const limit = this._displayLimit || 50;
+    const displayedTrucks = filteredTrucks.slice(0, limit);
+
     const badgeEl = document.getElementById('trucks-stats-badge');
     if (badgeEl) {
-      badgeEl.innerText = `${filteredTrucks.length} ${filteredTrucks.length === 1 ? 'Truck' : 'Trucks'}`;
+      badgeEl.innerText = `${totalMatching} ${totalMatching === 1 ? 'Truck' : 'Trucks'}`;
     }
 
     // 4. Content (Table for Desktop & Cards for Mobile)
     let listHTML = '';
-    if (filteredTrucks.length === 0) {
+    if (totalMatching === 0) {
       listHTML = `
         <div style="text-align:center;padding:4rem;color:var(--text-muted);background:var(--bg-surface);border-radius:var(--radius-md);border:1px solid var(--border-hairline);">
           <div style="font-size:2rem;margin-bottom:0.5rem;">🚚</div>
@@ -284,11 +342,13 @@ const WorkspaceTrucks = {
       `;
     } else {
       // Desktop Table
-      const rowsHTML = filteredTrucks.map(t => {
+      const rowsHTML = displayedTrucks.map(t => {
         const isUpdating = this._updatingTruckId === t.id;
         const statusBadge = this.renderStatusBadge(t);
         const bondTag = this.renderBondTag(t.category || t.bond_type);
         const bifChips = this.renderBifurcationChips(t.bifurcation);
+        const agingBadge = this.getTruckAging(t);
+        const quickBtns = this.renderQuickActionButtons(t);
 
         return `
           <tr class="truck-row ${isUpdating ? 'is-updating' : ''}" id="truck-row-${t.id}">
@@ -318,46 +378,77 @@ const WorkspaceTrucks = {
             <td style="font-size:0.75rem;color:var(--text-muted);white-space:nowrap;">
               <div>Arr: <strong style="color:var(--text-primary);">${AppUtils.escapeHtml(t.date_arrived || '—')}</strong></div>
               <div>Comp: <strong style="color:var(--text-primary);">${AppUtils.escapeHtml(t.date_completed || '—')}</strong></div>
+              <div style="margin-top:2px;">${agingBadge}</div>
             </td>
             <td>
-              <div style="display:flex;align-items:center;gap:6px;">
-                ${statusBadge}
-                ${this.renderStatusSelect(t)}
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  ${statusBadge}
+                  ${this.renderStatusSelect(t)}
+                </div>
+                ${quickBtns}
               </div>
             </td>
           </tr>
         `;
       }).join('');
 
+      const windowingControls = totalMatching > limit ? `
+        <div style="display:flex;justify-content:center;align-items:center;gap:12px;padding:1rem;background:var(--bg-surface);border-top:1px solid var(--border-hairline);">
+          <span style="font-size:0.85rem;color:var(--text-muted);">
+            Showing ${displayedTrucks.length} of ${totalMatching} trucks
+          </span>
+          <button class="action-btn" data-action="show-more-trucks" style="padding:4px 12px;font-size:0.8rem;">
+            Show More (+50)
+          </button>
+          <button class="action-btn" data-action="show-all-trucks" style="padding:4px 12px;font-size:0.8rem;">
+            Show All (${totalMatching})
+          </button>
+        </div>
+      ` : '';
+
       const desktopTableHTML = `
         <div class="table-responsive desktop-table-view" style="margin-top:1rem;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);overflow-x:auto;">
           <table class="data-table">
             <thead>
               <tr>
-                <th style="width:110px;">Endorsed</th>
-                <th style="width:140px;">Truck Number</th>
-                <th>Supplier & Cargo</th>
+                <th style="width:115px;cursor:pointer;" data-action="sort-trucks" data-col="endorsed" title="Sort by Endorsement Date">
+                  Endorsed ${this.renderSortIndicator('endorsed')}
+                </th>
+                <th style="width:145px;cursor:pointer;" data-action="sort-trucks" data-col="truck" title="Sort by Truck #">
+                  Truck Number ${this.renderSortIndicator('truck')}
+                </th>
+                <th style="cursor:pointer;" data-action="sort-trucks" data-col="supplier" title="Sort by Supplier">
+                  Supplier & Cargo ${this.renderSortIndicator('supplier')}
+                </th>
                 <th>Bifurcation Breakdown</th>
-                <th style="text-align:right;width:100px;">Cases</th>
-                <th style="width:140px;">Timestamps</th>
-                <th style="width:180px;">1-Tap Status</th>
+                <th style="text-align:right;width:105px;cursor:pointer;" data-action="sort-trucks" data-col="cases" title="Sort by Total Cases">
+                  Cases ${this.renderSortIndicator('cases')}
+                </th>
+                <th style="width:145px;">Timestamps & Aging</th>
+                <th style="width:230px;cursor:pointer;" data-action="sort-trucks" data-col="status" title="Sort by Status">
+                  Quick Status ${this.renderSortIndicator('status')}
+                </th>
               </tr>
             </thead>
             <tbody>
               ${rowsHTML}
             </tbody>
           </table>
+          ${windowingControls}
         </div>
       `;
 
       // Mobile Cards
       const mobileCardsHTML = `
         <div class="truck-mobile-card-list mobile-cards-view">
-          ${filteredTrucks.map(t => {
+          ${displayedTrucks.map(t => {
             const isUpdating = this._updatingTruckId === t.id;
             const statusBadge = this.renderStatusBadge(t);
             const bondTag = this.renderBondTag(t.category || t.bond_type);
             const bifChips = this.renderBifurcationChips(t.bifurcation);
+            const agingBadge = this.getTruckAging(t);
+            const quickBtns = this.renderQuickActionButtons(t);
 
             return `
               <div class="truck-mobile-card ${isUpdating ? 'is-updating' : ''}" id="truck-card-${t.id}">
@@ -391,20 +482,25 @@ const WorkspaceTrucks = {
                     <span>Endorsed: ${AppUtils.escapeHtml(t.endorsement_date)}</span>
                     <span>Arrived: ${AppUtils.escapeHtml(t.date_arrived || '—')}</span>
                   </div>
+                  <div style="margin-top:4px;">${agingBadge}</div>
                 </div>
 
-                <div class="truck-card-footer">
-                  <button class="action-btn" style="padding:4px 8px;font-size:0.75rem;" data-action="inspect-truck" data-truck-id="${AppUtils.escapeHtml(t.id)}">
-                    Inspect Details →
-                  </button>
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <span style="font-size:0.725rem;color:var(--text-muted);">Change:</span>
-                    ${this.renderStatusSelect(t)}
+                <div class="truck-card-footer" style="flex-direction:column;align-items:stretch;gap:8px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <button class="action-btn" style="padding:4px 8px;font-size:0.75rem;" data-action="inspect-truck" data-truck-id="${AppUtils.escapeHtml(t.id)}">
+                      Inspect Details →
+                    </button>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span style="font-size:0.725rem;color:var(--text-muted);">Change:</span>
+                      ${this.renderStatusSelect(t)}
+                    </div>
                   </div>
+                  <div>${quickBtns}</div>
                 </div>
               </div>
             `;
           }).join('')}
+          ${windowingControls}
         </div>
       `;
 
@@ -419,18 +515,166 @@ const WorkspaceTrucks = {
     container._delegatedTrucksListener = true;
 
     container.addEventListener('click', (e) => {
-      const target = e.target.closest('[data-action="inspect-truck"]');
-      if (target) {
-        this.openDrawerById(target.dataset.truckId);
+      const inspectTarget = e.target.closest('[data-action="inspect-truck"]');
+      if (inspectTarget) {
+        this.openDrawerById(inspectTarget.dataset.truckId);
+        return;
+      }
+
+      const quickTarget = e.target.closest('[data-action="quick-status"]');
+      if (quickTarget) {
+        this.onQuickStatusClick(quickTarget.dataset.truckId, quickTarget.dataset.status);
+        return;
+      }
+
+      const incTarget = e.target.closest('[data-action="open-incident-modal"]');
+      if (incTarget) {
+        this.openIncidentModal(incTarget.dataset.truckId);
+        return;
+      }
+
+      const sortTarget = e.target.closest('[data-action="sort-trucks"]');
+      if (sortTarget) {
+        this.setSort(sortTarget.dataset.col);
+        return;
+      }
+
+      const showMoreTarget = e.target.closest('[data-action="show-more-trucks"]');
+      if (showMoreTarget) {
+        this._displayLimit = (this._displayLimit || 50) + 50;
+        this.renderResults();
+        return;
+      }
+
+      const showAllTarget = e.target.closest('[data-action="show-all-trucks"]');
+      if (showAllTarget) {
+        this._displayLimit = 999999;
+        this.renderResults();
+        return;
       }
     });
 
     container.addEventListener('change', (e) => {
       const sel = e.target.closest('[data-action="truck-status-select"]');
       if (sel) {
-        this.onStatusSelectChange(sel.dataset.truckId, sel.value);
+        if (sel.value === '__INCIDENT__') {
+          this.openIncidentModal(sel.dataset.truckId);
+          sel.value = '';
+        } else {
+          this.onStatusSelectChange(sel.dataset.truckId, sel.value);
+        }
       }
     });
+  },
+
+  setSort(col) {
+    if (this._sortCol === col) {
+      this._sortDir = this._sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      this._sortCol = col;
+      this._sortDir = (col === 'cases' || col === 'endorsed') ? 'desc' : 'asc';
+    }
+    this.renderResults();
+  },
+
+  renderSortIndicator(col) {
+    if (this._sortCol !== col) return '<span style="opacity:0.3;font-size:0.7rem;">↕</span>';
+    return `<span style="color:var(--accent-amber);font-size:0.75rem;">${this._sortDir === 'asc' ? '▲' : '▼'}</span>`;
+  },
+
+  parseTruckDate(dateStr) {
+    if (!dateStr) return 0;
+    const parts = String(dateStr).trim().split(/[-/ ]/);
+    if (parts.length === 3) {
+      const months = { jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 };
+      const day = parseInt(parts[0], 10);
+      let month = -1;
+      const mStr = parts[1].toLowerCase().slice(0, 3);
+      if (months[mStr] !== undefined) {
+        month = months[mStr];
+      } else if (!isNaN(parseInt(parts[1], 10))) {
+        month = parseInt(parts[1], 10) - 1;
+      }
+      let year = parseInt(parts[2], 10);
+      if (year < 100) year += 2000;
+      if (!isNaN(day) && month >= 0 && !isNaN(year)) {
+        return Date.UTC(year, month, day);
+      }
+    }
+    return 0;
+  },
+
+  getTruckAging(t) {
+    if (t.is_incident) {
+      return `<span class="truck-aging-pill aging-incident" title="${AppUtils.escapeHtml(t.incident_note || 'Incident flagged')}">⚠️ ${AppUtils.escapeHtml(t.incident_note ? (t.incident_note.slice(0, 18) + (t.incident_note.length > 18 ? '...' : '')) : 'Delayed')}</span>`;
+    }
+    const st = (t.status || '').toLowerCase();
+    if (st === 'completed') {
+      return `<span class="truck-aging-pill aging-completed">Delivered</span>`;
+    }
+    const nowMs = Date.now();
+    if (st === 'unloading' || st === 'not opened') {
+      const arrMs = this.parseTruckDate(t.date_arrived) || this.parseTruckDate(t.endorsement_date);
+      if (!arrMs) return '';
+      const diffDays = Math.max(0, Math.floor((nowMs - arrMs) / (1000 * 60 * 60 * 24)));
+      if (diffDays === 0) {
+        return `<span class="truck-aging-pill ${st === 'unloading' ? 'aging-unloading' : 'aging-gate'}">Arrived Today</span>`;
+      }
+      const pillClass = diffDays >= 3 ? 'aging-incident' : (st === 'unloading' ? 'aging-unloading' : 'aging-gate');
+      return `<span class="truck-aging-pill ${pillClass}">${diffDays}d in yard</span>`;
+    }
+    const endMs = this.parseTruckDate(t.endorsement_date);
+    if (endMs) {
+      const diffDays = Math.max(0, Math.floor((nowMs - endMs) / (1000 * 60 * 60 * 24)));
+      if (diffDays >= 4) {
+        return `<span class="truck-aging-pill aging-transit">${diffDays}d en route</span>`;
+      }
+    }
+    return '';
+  },
+
+  renderQuickActionButtons(t) {
+    const st = (t.status || 'Not Arrived').toLowerCase();
+    const tid = AppUtils.escapeHtml(t.id);
+    if (st === 'not arrived') {
+      return `
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="quick-status-btn status-btn-gate" data-action="quick-status" data-truck-id="${tid}" data-status="Not Opened" title="Mark At Gate">🛑 Gate</button>
+          <button class="quick-status-btn status-btn-unload" data-action="quick-status" data-truck-id="${tid}" data-status="Unloading" title="Mark Unloading">🚚 Unload</button>
+          <button class="quick-status-btn status-btn-incident" data-action="open-incident-modal" data-truck-id="${tid}" title="Log Incident / Delay">⚠️</button>
+        </div>
+      `;
+    } else if (st === 'not opened') {
+      return `
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="quick-status-btn status-btn-unload" data-action="quick-status" data-truck-id="${tid}" data-status="Unloading" title="Begin Unloading">🚚 Unload</button>
+          <button class="quick-status-btn status-btn-complete" data-action="quick-status" data-truck-id="${tid}" data-status="Completed" title="Mark Completed">✅ Done</button>
+          <button class="quick-status-btn status-btn-incident" data-action="open-incident-modal" data-truck-id="${tid}" title="Log Incident / Delay">⚠️</button>
+        </div>
+      `;
+    } else if (st === 'unloading') {
+      return `
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="quick-status-btn status-btn-complete" data-action="quick-status" data-truck-id="${tid}" data-status="Completed" title="Complete Unloading">✅ Done</button>
+          <button class="quick-status-btn status-btn-gate" data-action="quick-status" data-truck-id="${tid}" data-status="Not Opened" title="Return to Gate Queue">🛑 Gate</button>
+          <button class="quick-status-btn status-btn-incident" data-action="open-incident-modal" data-truck-id="${tid}" title="Log Incident / Delay">⚠️</button>
+        </div>
+      `;
+    } else {
+      return `
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="quick-status-btn status-btn-unload" data-action="quick-status" data-truck-id="${tid}" data-status="Unloading" title="Revert to Unloading">🚚 Re-open</button>
+          <button class="quick-status-btn status-btn-incident" data-action="open-incident-modal" data-truck-id="${tid}" title="Add Incident Note">⚠️ Note</button>
+        </div>
+      `;
+    }
+  },
+
+  async onQuickStatusClick(truckId, newStatus) {
+    const data = AppState.trucksData || { trucks: [] };
+    const truck = (data.trucks || []).find(t => t.id === truckId);
+    if (!truck) return;
+    await this.applyStatusUpdate(truck, newStatus);
   },
 
   renderStatusBadge(t) {
@@ -559,16 +803,78 @@ const WorkspaceTrucks = {
     if (!truck) return;
 
     if (newStatus === '__INCIDENT__') {
-      const currentNote = truck.incident_note || '';
-      const note = prompt('Enter Incident / Delay Note (e.g. Stuck at Border, Accident, Driver Sick):', currentNote);
-      if (note === null) {
-        this.render();
-        return;
-      }
-      await this.applyStatusUpdate(truck, 'Not Arrived', null, null, note.trim());
+      this.openIncidentModal(truck.id);
     } else {
       await this.applyStatusUpdate(truck, newStatus);
     }
+  },
+
+  openIncidentModal(truckId) {
+    const data = AppState.trucksData || { trucks: [] };
+    const truck = (data.trucks || []).find(t => t.id === truckId);
+    if (!truck) return;
+    this._activeIncidentTruckId = truckId;
+
+    const modal = document.getElementById('truck-incident-modal');
+    const titleEl = document.getElementById('truck-incident-modal-title');
+    const subEl = document.getElementById('truck-incident-modal-sub');
+    const txt = document.getElementById('truck-incident-modal-textarea');
+
+    if (titleEl) titleEl.innerText = `Incident / Delay — ${truck.truck_number}`;
+    if (subEl) subEl.innerText = `${truck.supplier} • ${AppUtils.formatNumber(truck.total_quantity)} cs • ${truck.sheet_name}`;
+    if (txt) {
+      txt.value = truck.incident_note || '';
+    }
+    if (modal) {
+      modal.classList.add('open');
+      setTimeout(() => { if (txt) txt.focus(); }, 100);
+    }
+  },
+
+  closeIncidentModal() {
+    const modal = document.getElementById('truck-incident-modal');
+    if (modal) modal.classList.remove('open');
+    this._activeIncidentTruckId = null;
+  },
+
+  setIncidentPreset(preset) {
+    const txt = document.getElementById('truck-incident-modal-textarea');
+    if (!txt) return;
+    if (!txt.value.trim()) {
+      txt.value = preset;
+    } else if (!txt.value.includes(preset)) {
+      txt.value = `${txt.value.trim()}; ${preset}`;
+    }
+    txt.focus();
+  },
+
+  async saveIncidentFromModal() {
+    const truckId = this._activeIncidentTruckId;
+    if (!truckId) return;
+    const txt = document.getElementById('truck-incident-modal-textarea');
+    const note = txt ? txt.value.trim() : '';
+
+    const data = AppState.trucksData || { trucks: [] };
+    const truck = (data.trucks || []).find(t => t.id === truckId);
+    if (!truck) return;
+
+    this.closeIncidentModal();
+    if (!note) {
+      await this.applyStatusUpdate(truck, truck.status || 'Not Arrived', null, null, '');
+    } else {
+      await this.applyStatusUpdate(truck, 'Not Arrived', null, null, note);
+    }
+  },
+
+  async clearIncidentFromModal() {
+    const truckId = this._activeIncidentTruckId;
+    if (!truckId) return;
+    const data = AppState.trucksData || { trucks: [] };
+    const truck = (data.trucks || []).find(t => t.id === truckId);
+    if (!truck) return;
+
+    this.closeIncidentModal();
+    await this.applyStatusUpdate(truck, truck.status || 'Not Arrived', null, null, '');
   },
 
   async applyStatusUpdate(truck, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null) {
@@ -576,7 +882,8 @@ const WorkspaceTrucks = {
       status: truck.status,
       date_arrived: truck.date_arrived,
       date_completed: truck.date_completed,
-      incident_note: truck.incident_note
+      incident_note: truck.incident_note,
+      is_incident: truck.is_incident
     };
     const prevTrucksData = AppState.trucksData;
 
@@ -588,12 +895,22 @@ const WorkspaceTrucks = {
     truck.status = newStatus;
     if (newStatus === 'Unloading' || newStatus === 'Not Opened') {
       truck.date_arrived = dateArrived || truck.date_arrived || todayIST;
+      truck.date_completed = '';
+      truck.is_incident = false;
     } else if (newStatus === 'Completed') {
       truck.date_arrived = dateArrived || truck.date_arrived || todayIST;
       truck.date_completed = dateCompleted || truck.date_completed || todayIST;
+      truck.is_incident = false;
+    } else if (newStatus === 'Not Arrived') {
+      if (incidentNote) {
+        truck.is_incident = true;
+      } else if (incidentNote === '') {
+        truck.is_incident = false;
+      }
     }
     if (incidentNote !== null && incidentNote !== undefined) {
       truck.incident_note = incidentNote;
+      truck.is_incident = Boolean(incidentNote.trim());
     }
 
     this._updatingTruckId = truck.id;
@@ -607,7 +924,9 @@ const WorkspaceTrucks = {
         newStatus,
         dateArrived,
         dateCompleted,
-        incidentNote
+        incidentNote,
+        truck.row_index,
+        truck.supplier
       );
       AppUtils.showToast(`Updated ${truck.truck_number} -> ${newStatus}`, 'success');
     } catch (err) {
@@ -724,15 +1043,9 @@ const WorkspaceTrucks = {
     await this.applyStatusUpdate(truck, newStatus);
   },
 
-  async promptIncidentFromDrawer(truckId) {
-    const data = AppState.trucksData || { trucks: [] };
-    const truck = (data.trucks || []).find(t => t.id === truckId);
-    if (!truck) return;
-    const currentNote = truck.incident_note || '';
-    const note = prompt('Enter Incident / Delay Note:', currentNote);
-    if (note === null) return;
+  promptIncidentFromDrawer(truckId) {
     window.openDrawer(false);
-    await this.applyStatusUpdate(truck, 'Not Arrived', null, null, note.trim());
+    this.openIncidentModal(truckId);
   },
 
   copyTruckDetails(truckId) {
@@ -753,6 +1066,106 @@ const WorkspaceTrucks = {
     text += `\n_Generated via PermTrack Enterprise Terminal_`;
 
     AppUtils.copyToClipboard(text, 'Endorsement details copied to clipboard');
+  },
+
+  copyFleetSummary() {
+    const data = AppState.trucksData || { trucks: [] };
+    const rawTrucks = data.trucks || [];
+    const catFilter = AppState.categoryFilter || 'ALL';
+    const catTrucks = catFilter === 'ALL'
+      ? rawTrucks
+      : rawTrucks.filter(t => t.category === catFilter || (catFilter === 'IMFL' && t.bond_type === 'IMFL' && t.category !== 'BEER'));
+
+    const todayIST = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric'
+    }).format(new Date()).replace(/ /g, '-');
+
+    const unloading = catTrucks.filter(t => (t.status || '').toLowerCase() === 'unloading');
+    const atGate = catTrucks.filter(t => (t.status || '').toLowerCase() === 'not opened');
+    const inTransit = catTrucks.filter(t => (t.status || '').toLowerCase() === 'not arrived' && !t.is_incident);
+    const incidents = catTrucks.filter(t => t.is_incident);
+
+    let text = `📋 *BORGOHAIN ENTERPRISES — YARD & FLEET BULLETIN*\n`;
+    text += `📅 *Date:* ${todayIST} | *Category:* ${catFilter}\n\n`;
+
+    text += `🚚 *UNLOADING IN BAY (${unloading.length} trucks, ${AppUtils.formatInteger(unloading.reduce((s,t)=>s+(t.total_quantity||0),0))} cs):*\n`;
+    if (unloading.length === 0) {
+      text += `  • None currently unloading\n`;
+    } else {
+      unloading.forEach(t => {
+        text += `  • *${t.truck_number}* | ${t.supplier} | ${AppUtils.formatNumber(t.total_quantity)} cs | Arr: ${t.date_arrived || '—'}\n`;
+      });
+    }
+
+    text += `\n🛑 *AT GATE QUEUE (${atGate.length} trucks, ${AppUtils.formatInteger(atGate.reduce((s,t)=>s+(t.total_quantity||0),0))} cs):*\n`;
+    if (atGate.length === 0) {
+      text += `  • Yard gate is clear\n`;
+    } else {
+      atGate.forEach(t => {
+        text += `  • *${t.truck_number}* | ${t.supplier} | ${AppUtils.formatNumber(t.total_quantity)} cs | Arr: ${t.date_arrived || '—'}\n`;
+      });
+    }
+
+    if (incidents.length > 0) {
+      text += `\n⚠️ *INCIDENTS & FLAGGED DELAYS (${incidents.length}):*\n`;
+      incidents.forEach(t => {
+        text += `  • *${t.truck_number}* (${t.supplier}) -> ${t.incident_note || 'Delay reported'}\n`;
+      });
+    }
+
+    text += `\n⏳ *IN TRANSIT (${inTransit.length} trucks, ${AppUtils.formatInteger(inTransit.reduce((s,t)=>s+(t.total_quantity||0),0))} cs arriving)*\n`;
+    text += `\n_Generated via PermTrack Enterprise Fleet Terminal_`;
+
+    AppUtils.copyToClipboard(text, 'WhatsApp Yard Fleet Bulletin copied to clipboard');
+  },
+
+  exportFleetCSV() {
+    const data = AppState.trucksData || { trucks: [] };
+    const rawTrucks = data.trucks || [];
+    const catFilter = AppState.categoryFilter || 'ALL';
+    const catTrucks = catFilter === 'ALL'
+      ? rawTrucks
+      : rawTrucks.filter(t => t.category === catFilter || (catFilter === 'IMFL' && t.bond_type === 'IMFL' && t.category !== 'BEER'));
+
+    if (catTrucks.length === 0) {
+      AppUtils.showToast('No truck records to export', 'info');
+      return;
+    }
+
+    const headers = ['Endorsement Date', 'Truck Number', 'Supplier', 'Bond Type', 'Category', 'Total Cases', 'Date Arrived', 'Date Completed', 'Status', 'Incident Note', 'Liquor Brands', 'Target Sheet'];
+    const rows = [headers.join(',')];
+
+    catTrucks.forEach(t => {
+      const row = [
+        JSON.stringify(t.endorsement_date || ''),
+        JSON.stringify(t.truck_number || ''),
+        JSON.stringify(t.supplier || ''),
+        JSON.stringify(t.bond_type || ''),
+        JSON.stringify(t.category || ''),
+        t.total_quantity || 0,
+        JSON.stringify(t.date_arrived || ''),
+        JSON.stringify(t.date_completed || ''),
+        JSON.stringify(t.status || ''),
+        JSON.stringify(t.incident_note || ''),
+        JSON.stringify(t.liquor_types || ''),
+        JSON.stringify(t.sheet_name || '')
+      ];
+      rows.push(row.join(','));
+    });
+
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const todayIST = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric'
+    }).format(new Date()).replace(/ /g, '_');
+    a.download = `truck_fleet_endorsements_${todayIST}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    AppUtils.showToast(`Exported ${catTrucks.length} trucks to CSV`, 'success');
   }
 };
 

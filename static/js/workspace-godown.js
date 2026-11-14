@@ -22,9 +22,19 @@ const WorkspaceGodown = {
       </div>
     ` : '';
 
+    // Category notice when active categoryFilter is not ALL
+    const catNotice = AppState.categoryFilter !== 'ALL' ? `
+      <div class="godown-category-notice" style="display:flex;align-items:center;gap:8px;padding:0.6rem 1rem;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.25);border-radius:var(--radius-sm);margin-bottom:1rem;font-size:0.8rem;color:#60a5fa;">
+        <span>ℹ️ Category filter <strong>${AppState.categoryFilter}</strong> active: Portal breakdown shows ${AppState.categoryFilter} column volume, while Physical Godown is recorded as the total gate count across all categories.</span>
+      </div>
+    ` : '';
+
     const series = data.daily_series || [];
     const displayedSeries = AppState.godownVarianceOnly
-      ? series.filter(d => !d.is_closed && (d.godown_cases === null || d.godown_cases === undefined || Math.abs(d.difference || 0) >= 0.01))
+      ? series.filter(d => (d.godown_cases !== null && d.godown_cases !== undefined)
+          ? Math.abs(d.difference || 0) >= 0.01
+          : !d.is_closed
+        )
       : series;
 
     const totalPortalCases = series.reduce((acc, d) => acc + (d.cases || 0), 0);
@@ -40,6 +50,7 @@ const WorkspaceGodown = {
     // 1. Top Summary Cards (4 Cards)
     const summaryCardsHTML = `
       ${dayModeNotice}
+      ${catNotice}
       <div class="executive-kpi-grid" id="godown-kpi-grid" style="margin-bottom:1.25rem;">
         <div class="kpi-surface-card">
           <div class="kpi-header">
@@ -185,28 +196,38 @@ const WorkspaceGodown = {
 
               <!-- Physical Godown Input & Match Row -->
               <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;padding-top:0.6rem;border-top:1px solid var(--border-hairline);">
-                <div style="display:flex;align-items:center;gap:0.5rem;flex:1;">
+                <div style="display:flex;align-items:center;gap:0.4rem;flex:1;flex-wrap:wrap;">
                   <span style="font-size:0.75rem;color:var(--text-muted);text-transform:uppercase;">Physical:</span>
                   <input
                     type="number"
                     step="0.01"
+                    min="0"
                     id="godown-mobile-input-${d.date_key}"
                     data-date-key="${d.date_key}"
                     data-last-saved="${initVal}"
                     class="godown-input-cell"
-                    style="max-width:110px;"
+                    style="max-width:105px;"
                     value="${initVal}"
                     placeholder="0.00"
                     onkeydown="WorkspaceGodown.handleInputKeydown(event, '${d.date_key}', ${idx}, true)"
                     onblur="WorkspaceGodown.saveInput('${d.date_key}', this, true)"
                   />
-                  <button class="action-btn" style="padding:4px 8px;font-size:0.75rem;" onclick="WorkspaceGodown.matchSingleDay('${d.date_key}', ${d.cases})">
+                  <button class="action-btn" style="padding:4px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.matchSingleDay('${d.date_key}', ${d.cases})" title="Match to Portal Dispatched">
                     Match
+                  </button>
+                  <button class="action-btn" style="padding:4px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="Audit Note">
+                    📝
+                  </button>
+                  <button class="action-btn" style="padding:4px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.clearDay('${d.date_key}')" title="Clear Physical Count">
+                    ✕
                   </button>
                 </div>
                 <div id="godown-mobile-variance-${d.date_key}">
                   ${varBadge}
                 </div>
+              </div>
+              <div id="godown-mobile-note-${d.date_key}" style="margin-top:4px;">
+                ${d.note ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="${AppUtils.escapeHtml(d.note)}">📝 ${AppUtils.escapeHtml(d.note)}</span>` : ''}
               </div>
             </div>
           `;
@@ -228,9 +249,9 @@ const WorkspaceGodown = {
                 <th style="text-align:right;">IMFL Cases</th>
                 <th style="text-align:right;">CS Cases</th>
                 <th style="text-align:right;">Portal Dispatched (cs)</th>
-                <th style="text-align:right;width:150px;">Physical Godown (cs)</th>
+                <th style="text-align:right;width:140px;">Physical Godown (cs)</th>
                 <th style="text-align:right;">Net Variance</th>
-                <th style="text-align:center;width:90px;">Action</th>
+                <th style="text-align:center;width:125px;">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -248,6 +269,9 @@ const WorkspaceGodown = {
                     <td class="num-tabular">
                       <div style="font-weight:700;">${AppUtils.escapeHtml(d.date_str)}</div>
                       ${metaStr}
+                      <div id="godown-note-${d.date_key}">
+                        ${d.note ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="${AppUtils.escapeHtml(d.note)}">📝 ${AppUtils.escapeHtml(d.note)}</span>` : ''}
+                      </div>
                     </td>
                     <td style="color:var(--text-secondary);">${AppUtils.escapeHtml(d.day)}</td>
                     <td>
@@ -265,6 +289,7 @@ const WorkspaceGodown = {
                       <input
                         type="number"
                         step="0.01"
+                        min="0"
                         id="godown-input-${d.date_key}"
                         data-date-key="${d.date_key}"
                         data-index="${idx}"
@@ -278,9 +303,17 @@ const WorkspaceGodown = {
                     </td>
                     <td style="text-align:right;" id="godown-variance-${d.date_key}">${varBadge}</td>
                     <td style="text-align:center;">
-                      <button class="action-btn" style="padding:3px 8px;font-size:0.75rem;" onclick="WorkspaceGodown.matchSingleDay('${d.date_key}', ${d.cases})">
-                        Match
-                      </button>
+                      <div style="display:flex;align-items:center;justify-content:center;gap:4px;">
+                        <button class="action-btn" style="padding:3px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.matchSingleDay('${d.date_key}', ${d.cases})" title="Match to Portal Dispatched">
+                          Match
+                        </button>
+                        <button class="action-btn" style="padding:3px 6px;font-size:0.75rem;" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="Audit Note">
+                          📝
+                        </button>
+                        <button class="action-btn" style="padding:3px 6px;font-size:0.75rem;" onclick="WorkspaceGodown.clearDay('${d.date_key}')" title="Clear Physical Count">
+                          ✕
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 `;
@@ -288,7 +321,7 @@ const WorkspaceGodown = {
             </tbody>
             <tfoot>
               <tr style="background:var(--bg-elevated);font-weight:700;border-top:1px solid var(--border-strong);">
-                <td colspan="6" style="text-align:right;text-transform:uppercase;font-size:0.75rem;color:var(--text-muted);">Totals (${series.length} Days):</td>
+                <td colspan="6" style="text-align:right;text-transform:uppercase;font-size:0.75rem;color:var(--text-muted);">Totals (${AppState.godownVarianceOnly ? `Showing ${displayedSeries.length} of ${series.length} Days` : `All ${series.length} Days`}):</td>
                 <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(totalPortalCases)}</td>
                 <td class="cell-num" style="text-align:right;" id="godown-foot-physical">${hasAnyPhysical ? AppUtils.formatNumber(totalPhysicalCases) : '—'}</td>
                 <td class="cell-num" style="text-align:right;${hasAnyPhysical ? (Math.abs(netVariance) < 0.01 ? 'color:var(--status-success);' : (netVariance > 0 ? 'color:var(--accent-amber);' : 'color:var(--status-danger);')) : ''}" id="godown-foot-variance">
@@ -315,10 +348,10 @@ const WorkspaceGodown = {
       // Advance focus to next input
       const nextIdx = idx + 1;
       const selector = isMobile
-        ? `#godown-mobile-input-`
+        ? `#workspace-godown-content .mobile-cards-view .godown-input-cell`
         : `input[data-index="${nextIdx}"]`;
       const nextInput = isMobile
-        ? document.querySelectorAll('.mobile-cards-view .godown-input-cell')[nextIdx]
+        ? document.querySelectorAll('#workspace-godown-content .mobile-cards-view .godown-input-cell')[nextIdx]
         : document.querySelector(selector);
 
       if (nextInput) {
@@ -339,10 +372,19 @@ const WorkspaceGodown = {
       AppUtils.showToast('Please enter a valid number', 'warning');
       return;
     }
+    if (casesVal !== null && casesVal < 0) {
+      AppUtils.showToast('Physical count cannot be negative', 'warning');
+      input.value = input.dataset.lastSaved || '';
+      return;
+    }
     const currentValStr = casesVal !== null ? String(casesVal) : '';
 
-    // Prevent double POST on enter + blur if unchanged
-    if (input.dataset.lastSaved !== undefined && input.dataset.lastSaved === currentValStr) {
+    // Prevent double POST on enter + blur if unchanged (numeric comparison)
+    const lastSavedNum = (input.dataset.lastSaved !== undefined && input.dataset.lastSaved !== '') ? Number(input.dataset.lastSaved) : null;
+    if (lastSavedNum !== null && casesVal !== null && Math.abs(lastSavedNum - casesVal) < 0.0001) {
+      return;
+    }
+    if (lastSavedNum === null && casesVal === null) {
       return;
     }
 
@@ -353,7 +395,11 @@ const WorkspaceGodown = {
 
     try {
       // Fix 1: Call AppAPI.saveGodownEntry
-      const res = await AppAPI.saveGodownEntry(dateKey, casesVal, '');
+      const row = (AppState.movementData && AppState.movementData.daily_series)
+        ? AppState.movementData.daily_series.find(d => d.date_key === dateKey)
+        : null;
+      const existingNote = row ? (row.note || '') : '';
+      const res = await AppAPI.saveGodownEntry(dateKey, casesVal, existingNote);
       input.dataset.lastSaved = currentValStr;
 
       // Sync the twin input (desktop vs mobile)
@@ -368,7 +414,6 @@ const WorkspaceGodown = {
       // Update local movementData state
       const data = AppState.movementData;
       if (data && data.daily_series) {
-        const row = data.daily_series.find(d => d.date_key === dateKey);
         if (row) {
           row.godown_cases = casesVal;
           row.difference = casesVal !== null ? (casesVal - (row.cases || 0)) : null;
@@ -390,6 +435,9 @@ const WorkspaceGodown = {
       this.updateTopCardsInPlace();
     } catch (e) {
       AppUtils.showToast('Failed to save godown count: ' + e.message, 'danger');
+      input.value = input.dataset.lastSaved || '';
+      input.classList.add('input-error');
+      setTimeout(() => input.classList.remove('input-error'), 1800);
     } finally {
       this._savingKeys.delete(dateKey);
     }
@@ -430,6 +478,16 @@ const WorkspaceGodown = {
       mMeta.innerText = metaStr;
       mMeta.style.display = metaStr ? 'block' : 'none';
     }
+
+    const noteBadgeHTML = row.note
+      ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${dateKey}')" title="${AppUtils.escapeHtml(row.note)}">📝 ${AppUtils.escapeHtml(row.note)}</span>`
+      : '';
+
+    const dNote = document.getElementById(`godown-note-${dateKey}`);
+    if (dNote) dNote.innerHTML = noteBadgeHTML;
+
+    const mNote = document.getElementById(`godown-mobile-note-${dateKey}`);
+    if (mNote) mNote.innerHTML = noteBadgeHTML;
   },
 
   updateSummaryFromDailySeries() {
@@ -509,22 +567,21 @@ const WorkspaceGodown = {
     if (mobileInput) mobileInput.value = val.toFixed(2);
 
     try {
-      const res = await AppAPI.saveGodownEntry(dateKey, val, 'Matched to portal');
+      const data = AppState.movementData;
+      const row = (data && data.daily_series) ? data.daily_series.find(d => d.date_key === dateKey) : null;
+      const noteToPreserve = row ? (row.note || 'Matched to portal') : 'Matched to portal';
+      const res = await AppAPI.saveGodownEntry(dateKey, val, noteToPreserve);
       AppUtils.showToast(`Matched ${AppUtils.formatDateKeyToDisplay(dateKey)} to portal (${val} cs)`, 'success');
 
       if (desktopInput) desktopInput.dataset.lastSaved = String(val);
       if (mobileInput) mobileInput.dataset.lastSaved = String(val);
 
-      const data = AppState.movementData;
-      if (data && data.daily_series) {
-        const row = data.daily_series.find(d => d.date_key === dateKey);
-        if (row) {
-          row.godown_cases = val;
-          row.difference = 0.0;
-          row.updated_by = (res && res.entry && res.entry.updated_by) || (AppState.user && (AppState.user.name || AppState.user.username)) || 'Portal Match';
-          row.updated_at = (res && res.entry && res.entry.updated_at) || new Date().toLocaleString();
-          this.updateRowVarianceInPlace(dateKey, row);
-        }
+      if (row) {
+        row.godown_cases = val;
+        row.difference = 0.0;
+        row.updated_by = (res && res.entry && res.entry.updated_by) || (AppState.user && (AppState.user.name || AppState.user.username)) || 'Portal Match';
+        row.updated_at = (res && res.entry && res.entry.updated_at) || new Date().toLocaleString();
+        this.updateRowVarianceInPlace(dateKey, row);
       }
       this.updateSummaryFromDailySeries();
       this.updateTopCardsInPlace();
@@ -535,11 +592,103 @@ const WorkspaceGodown = {
     }
   },
 
-  // Fix 1: Batch match with bounded concurrency and button loading state
+  async clearDay(dateKey) {
+    const data = AppState.movementData;
+    const row = (data && data.daily_series) ? data.daily_series.find(d => d.date_key === dateKey) : null;
+    if (!row || (row.godown_cases === null && row.godown_cases === undefined)) return;
+    if (!confirm(`Clear recorded physical count for ${AppUtils.formatDateKeyToDisplay(dateKey)}?`)) return;
+
+    const inpD = document.getElementById(`godown-input-${dateKey}`);
+    const inpM = document.getElementById(`godown-mobile-input-${dateKey}`);
+    if (inpD) { inpD.value = ''; inpD.dataset.lastSaved = ''; }
+    if (inpM) { inpM.value = ''; inpM.dataset.lastSaved = ''; }
+
+    try {
+      await AppAPI.saveGodownEntry(dateKey, null, row.note || '');
+      row.godown_cases = null;
+      row.difference = null;
+      row.updated_by = null;
+      row.updated_at = null;
+      this.updateRowVarianceInPlace(dateKey, row);
+      this.updateSummaryFromDailySeries();
+      this.updateTopCardsInPlace();
+      AppUtils.showToast(`Cleared count for ${AppUtils.formatDateKeyToDisplay(dateKey)}`, 'info');
+    } catch (e) {
+      AppUtils.showToast('Failed to clear: ' + e.message, 'danger');
+    }
+  },
+
+  openNoteModal(dateKey) {
+    const data = AppState.movementData;
+    const row = (data && data.daily_series) ? data.daily_series.find(d => d.date_key === dateKey) : null;
+    if (!row) return;
+
+    this._activeNoteDateKey = dateKey;
+    const modal = document.getElementById('godown-note-modal');
+    const titleEl = document.getElementById('godown-note-modal-title');
+    const subEl = document.getElementById('godown-note-modal-sub');
+    const txt = document.getElementById('godown-note-modal-textarea');
+
+    if (titleEl) titleEl.innerText = `Audit Note — ${row.date_str}`;
+    if (subEl) subEl.innerText = `Portal: ${AppUtils.formatNumber(row.cases)} cs • Physical: ${row.godown_cases !== null ? AppUtils.formatNumber(row.godown_cases) + ' cs' : 'None'}`;
+    if (txt) {
+      txt.value = row.note || '';
+    }
+    if (modal) {
+      modal.classList.add('open');
+      setTimeout(() => { if (txt) txt.focus(); }, 100);
+    }
+  },
+
+  closeNoteModal() {
+    const modal = document.getElementById('godown-note-modal');
+    if (modal) modal.classList.remove('open');
+    this._activeNoteDateKey = null;
+  },
+
+  async saveNoteFromModal() {
+    const dateKey = this._activeNoteDateKey;
+    if (!dateKey) return;
+    const txt = document.getElementById('godown-note-modal-textarea');
+    const noteVal = txt ? txt.value.trim() : '';
+
+    const data = AppState.movementData;
+    const row = (data && data.daily_series) ? data.daily_series.find(d => d.date_key === dateKey) : null;
+    if (!row) return;
+
+    try {
+      await AppAPI.saveGodownEntry(dateKey, row.godown_cases, noteVal);
+      row.note = noteVal || null;
+      this.updateRowVarianceInPlace(dateKey, row);
+      AppUtils.showToast(`Saved audit note for ${AppUtils.formatDateKeyToDisplay(dateKey)}`, 'success');
+      this.closeNoteModal();
+    } catch (e) {
+      AppUtils.showToast('Failed to save note: ' + e.message, 'danger');
+    }
+  },
+
+  // Safe Batch match with bounded concurrency
   async matchAllPortal() {
     const data = AppState.movementData;
     if (!data || !data.daily_series) return;
-    if (!confirm('Match all operating days to portal dispatched counts?')) return;
+
+    const allOperatingDays = data.daily_series.filter(d => !d.is_closed);
+    if (allOperatingDays.length === 0) {
+      AppUtils.showToast('No operating days found in current period', 'info');
+      return;
+    }
+
+    const unenteredDays = allOperatingDays.filter(d => d.godown_cases === null || d.godown_cases === undefined);
+    let daysToMatch = [];
+
+    if (unenteredDays.length > 0 && unenteredDays.length < allOperatingDays.length) {
+      const matchOnlyUnentered = confirm(`Found ${unenteredDays.length} unentered operating days (and ${allOperatingDays.length - unenteredDays.length} days with existing manual counts).\n\nClick OK to match ONLY the ${unenteredDays.length} unentered days to portal dispatches.\n(Existing manual counts will be preserved).\n\nClick Cancel to abort.`);
+      if (!matchOnlyUnentered) return;
+      daysToMatch = unenteredDays;
+    } else {
+      if (!confirm(`Match all ${allOperatingDays.length} operating days to portal dispatched counts?`)) return;
+      daysToMatch = allOperatingDays;
+    }
 
     const btn = document.getElementById('match-all-portal-btn');
     if (btn) {
@@ -549,7 +698,6 @@ const WorkspaceGodown = {
 
     let successCount = 0;
     let failCount = 0;
-    const daysToMatch = data.daily_series.filter(d => !d.is_closed);
 
     // Bounded concurrency pool (2 workers)
     const concurrency = 2;
@@ -558,7 +706,7 @@ const WorkspaceGodown = {
       while (index < daysToMatch.length) {
         const d = daysToMatch[index++];
         try {
-          const res = await AppAPI.saveGodownEntry(d.date_key, d.cases, 'Batch matched to portal');
+          const res = await AppAPI.saveGodownEntry(d.date_key, d.cases, d.note || 'Batch matched to portal');
           d.godown_cases = d.cases;
           d.difference = 0.0;
           d.updated_by = (res && res.entry && res.entry.updated_by) || (AppState.user && (AppState.user.name || AppState.user.username)) || 'Portal Match';

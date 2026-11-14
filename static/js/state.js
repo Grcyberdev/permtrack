@@ -58,7 +58,7 @@ const AppState = {
   isLoadingTrucks: false,
   truckSearchQuery: '',
   truckCategoryFilter: 'ALL', // 'ALL' | 'BEER' | 'IMFL' | 'CS'
-  truckStatusTab: 'ALL'        // 'ALL' | 'ACTIVE' | 'UNLOADING' | 'NOT OPENED' | 'NOT ARRIVED' | 'COMPLETED'
+  truckStatusTab: 'ACTIVE'        // 'ACTIVE' | 'UNLOADING' | 'NOT OPENED' | 'NOT ARRIVED' | 'INCIDENTS' | 'COMPLETED' | 'ALL'
 };
 
 window.AppState = AppState;

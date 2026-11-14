@@ -2088,6 +2088,146 @@ button {
   border-color: var(--accent-amber);
 }
 
+/* 1-Tap Quick Status Buttons */
+.quick-status-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 2px 7px;
+  font-size: 0.725rem;
+  font-weight: 600;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.quick-status-btn:hover {
+  transform: translateY(-1px);
+}
+
+.quick-status-btn.status-btn-gate {
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #f87171;
+}
+.quick-status-btn.status-btn-gate:hover {
+  background: rgba(239, 68, 68, 0.15);
+}
+
+.quick-status-btn.status-btn-unload {
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #f59e0b;
+}
+.quick-status-btn.status-btn-unload:hover {
+  background: rgba(245, 158, 11, 0.15);
+}
+
+.quick-status-btn.status-btn-complete {
+  border-color: rgba(34, 197, 94, 0.35);
+  color: #4ade80;
+}
+.quick-status-btn.status-btn-complete:hover {
+  background: rgba(34, 197, 94, 0.15);
+}
+
+.quick-status-btn.status-btn-incident {
+  border-color: rgba(239, 68, 68, 0.3);
+  color: #ef4444;
+}
+.quick-status-btn.status-btn-incident:hover {
+  background: rgba(239, 68, 68, 0.2);
+}
+
+/* Truck Aging & Yard Duration Pills */
+.truck-aging-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.truck-aging-pill.aging-gate {
+  background: rgba(239, 68, 68, 0.12);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+}
+
+.truck-aging-pill.aging-unloading {
+  background: rgba(245, 158, 11, 0.12);
+  color: #f59e0b;
+  border: 1px solid rgba(245, 158, 11, 0.25);
+}
+
+.truck-aging-pill.aging-transit {
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.truck-aging-pill.aging-incident {
+  background: rgba(239, 68, 68, 0.18);
+  color: #ef4444;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.truck-aging-pill.aging-completed {
+  background: rgba(34, 197, 94, 0.12);
+  color: #4ade80;
+  border: 1px solid rgba(34, 197, 94, 0.25);
+}
+
+/* Godown Audit Note Badges & Validation */
+.godown-note-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  font-size: 0.7rem;
+  font-weight: 500;
+  border-radius: var(--radius-xs);
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  color: var(--accent-amber);
+  cursor: pointer;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.godown-note-badge:hover {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.input-error {
+  border-color: var(--status-danger) !important;
+  box-shadow: 0 0 0 1px var(--status-danger);
+}
+
+/* Incident Preset Chips */
+.incident-preset-chip {
+  padding: 3px 8px;
+  font-size: 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.incident-preset-chip:hover {
+  background: var(--bg-elevated);
+  border-color: var(--accent-amber);
+  color: var(--text-primary);
+}
+
 .truck-mobile-card-list {
   flex-direction: column;
   gap: 0.75rem;

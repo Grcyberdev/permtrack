@@ -158,6 +158,7 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
     sh = gc.open(SPREADSHEET_NAME)
 
     trucks = []
+    warnings = []
     
     # 1. Fetch IMFL & Beer Endorsements
     try:
@@ -217,6 +218,7 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
                     "incident_note": incident_note
                 })
     except Exception as e:
+        warnings.append(f"IMFL/Beer Sheet: {e}")
         print(f"⚠️ Error fetching IMFL endorsements: {e}")
 
     # 2. Fetch Country Spirit Endorsements
@@ -273,6 +275,7 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
                     "incident_note": incident_note
                 })
     except Exception as e:
+        warnings.append(f"Country Spirit Sheet: {e}")
         print(f"⚠️ Error fetching CS endorsements: {e}")
 
     # Canonical Sort: Status Z-A (Unloading -> Not Opened -> Not Arrived -> Completed),
@@ -329,6 +332,7 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
         "status": "success",
         "last_updated": get_now_ist().strftime("%d-%b-%Y, %I:%M %p"),
         "cached_at": now,
+        "warnings": warnings,
         "kpis": kpis,
         "trucks": trucks
     }
@@ -363,7 +367,9 @@ def update_truck_status(
     new_status: str,
     date_arrived: Optional[str] = None,
     date_completed: Optional[str] = None,
-    incident_note: Optional[str] = None
+    incident_note: Optional[str] = None,
+    row_index: Optional[int] = None,
+    supplier: Optional[str] = None
 ) -> Dict[str, Any]:
     with _SHEETS_LOCK:
         return _update_truck_status_unlocked(
@@ -374,6 +380,8 @@ def update_truck_status(
             date_arrived=date_arrived,
             date_completed=date_completed,
             incident_note=incident_note,
+            row_index=row_index,
+            supplier=supplier
         )
 
 def _update_truck_status_unlocked(
@@ -383,13 +391,15 @@ def _update_truck_status_unlocked(
     new_status: str,
     date_arrived: Optional[str] = None,
     date_completed: Optional[str] = None,
-    incident_note: Optional[str] = None
+    incident_note: Optional[str] = None,
+    row_index: Optional[int] = None,
+    supplier: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Updates truck status in Google Sheet with 1-tap workflow:
     - Auto-stamps DateArrived / DateCompleted in IST
     - Applies background row color
-    - Automatically re-sorts sheet (Status Z-A, DateArrived Z-A)
+    - Automatically re-sorts sheet (Status Z-A)
     - Updates local cache
     """
     global _TRUCK_CACHE, _TRUCK_CACHE_TIME
@@ -405,13 +415,32 @@ def _update_truck_status_unlocked(
     clean_truck = "".join(truck_number.split()).upper()
     target_row = None
 
-    for idx, r in enumerate(all_vals[1:], 2):
-        if len(r) > 2:
-            r_truck = "".join(r[2].split()).upper()
-            r_date = r[0].strip()
-            if r_truck == clean_truck and (r_date == endorsement_date or not endorsement_date):
-                target_row = idx
-                break
+    # 1. Try row_index if provided and valid
+    if row_index is not None and isinstance(row_index, int) and 1 < row_index <= len(all_vals):
+        r_candidate = all_vals[row_index - 1]
+        if len(r_candidate) > 2:
+            r_truck = "".join(r_candidate[2].split()).upper()
+            if r_truck == clean_truck:
+                target_row = row_index
+
+    # 2. Fallback to scanning rows
+    if not target_row:
+        candidates = []
+        for idx, r in enumerate(all_vals[1:], 2):
+            if len(r) > 2:
+                r_truck = "".join(r[2].split()).upper()
+                r_date = r[0].strip()
+                r_sup = r[1].strip() if len(r) > 1 else ""
+                if r_truck == clean_truck and (r_date == endorsement_date or not endorsement_date):
+                    candidates.append((idx, r_sup))
+        
+        if candidates:
+            if supplier:
+                clean_sup = supplier.strip().lower()
+                sup_matches = [c[0] for c in candidates if clean_sup in c[1].lower() or c[1].lower() in clean_sup]
+                target_row = sup_matches[0] if sup_matches else candidates[0][0]
+            else:
+                target_row = candidates[0][0]
 
     if not target_row:
         raise ValueError(f"Truck {truck_number} on {endorsement_date} not found in '{sheet_name}'.")
@@ -426,7 +455,7 @@ def _update_truck_status_unlocked(
 
     if status_lower in ("not opened", "unloading"):
         final_arrived = date_arrived or current_arrived or today_str
-        final_completed = current_completed
+        final_completed = date_completed or ""
     elif status_lower == "completed":
         final_completed = date_completed or today_str
         final_arrived = date_arrived or current_arrived or today_str
@@ -435,7 +464,7 @@ def _update_truck_status_unlocked(
         final_completed = ""
     else:
         final_arrived = date_arrived or current_arrived
-        final_completed = date_completed or current_completed
+        final_completed = date_completed or ""
 
     # Cells to update: Col 6 (Status), Col 7 (DateArrived), Col 8 (DateCompleted)
     cells = [
@@ -459,11 +488,11 @@ def _update_truck_status_unlocked(
         except Exception as e_color:
             print(f"⚠️ Color format warning: {e_color}")
 
-    # Auto-sort sheet range A2:I<total>
+    # Auto-sort sheet range A2:I<total> by Status (Col 6 Z-A gives Unloading -> Not Opened -> Not Arrived -> Completed)
     try:
         num_rows = len(all_vals)
         if num_rows > 2:
-            ws.sort((6, 'des'), (7, 'des'), (1, 'des'), range=f"A2:I{num_rows}")
+            ws.sort((6, 'des'), range=f"A2:I{num_rows}")
     except Exception as e_sort:
         print(f"⚠️ Auto-sort warning: {e_sort}")
 

@@ -54,6 +54,9 @@
     if (AppState.activeWorkspace === 'products' && AppState.productSubView && AppState.productSubView !== 'brands') {
       p.set('sub', AppState.productSubView);
     }
+    if (AppState.activeWorkspace === 'trucks' && AppState.truckStatusTab && AppState.truckStatusTab !== 'ACTIVE') {
+      p.set('truckTab', AppState.truckStatusTab);
+    }
 
     const newHash = '#' + p.toString();
     if (window.location.hash !== newHash) {
@@ -92,6 +95,10 @@
       }
       if (sub && ['brands', 'packs', 'picklist'].includes(sub)) {
         AppState.productSubView = sub;
+      }
+      const truckTab = p.get('truckTab');
+      if (truckTab && ['ACTIVE', 'UNLOADING', 'NOT OPENED', 'NOT ARRIVED', 'INCIDENTS', 'COMPLETED', 'ALL'].includes(truckTab.toUpperCase())) {
+        AppState.truckStatusTab = truckTab.toUpperCase();
       }
       return true;
     } catch (e) {
@@ -270,6 +277,25 @@
       if (reqId !== horizonRequestSeq) return;
       console.error('Failed to refresh horizon:', e);
       if (ind) ind.innerText = 'Offline';
+
+      if (!AppState.movementData) {
+        const ws = AppState.activeWorkspace || 'pulse';
+        const contentEl = document.getElementById(`workspace-${ws}-content`);
+        if (contentEl) {
+          contentEl.innerHTML = `
+            <div style="text-align:center;padding:5rem 1rem;color:var(--text-muted);max-width:480px;margin:2rem auto;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);">
+              <div style="font-size:2.5rem;margin-bottom:0.75rem;">📡</div>
+              <div style="font-weight:700;font-size:1.1rem;color:var(--text-primary);margin-bottom:0.5rem;">Connection to Excise Terminal Interrupted</div>
+              <div style="font-size:0.85rem;line-height:1.5;margin-bottom:1.5rem;">
+                ${AppUtils.escapeHtml(e.message || 'The server may be starting or temporarily unreachable.')}
+              </div>
+              <button class="action-btn" onclick="window.refreshCurrentHorizon(true)" style="margin:0 auto;padding:8px 20px;font-weight:600;background:var(--accent-amber);color:#090B10;border:none;cursor:pointer;">
+                🔄 Reconnect & Refresh
+              </button>
+            </div>
+          `;
+        }
+      }
     } finally {
       if (reqId === horizonRequestSeq) {
         if (activeHorizonAbortController === controller) {
@@ -840,6 +866,7 @@
    * Workspace Switcher (Fix 31: Day mode switch to month when opening Godown)
    */
   window.switchWorkspace = async function(ws) {
+    const prevWs = AppState.activeWorkspace;
     AppState.activeWorkspace = ws;
     syncWorkspaceTabs();
 
@@ -848,8 +875,20 @@
         ? AppState.movementData.horizon.start_date_key
         : AppState.anchorDate;
       AppState._godownMonthSwitchedFromDay = dayDateKey;
+      AppState._prevHorizonBeforeGodown = 'day';
       AppState.horizonMode = 'month';
       AppState.anchorDate = dayDateKey ? AppUtils.formatDateKeyToInput(dayDateKey) : null;
+      syncStateToUrlHash();
+      await window.refreshCurrentHorizon();
+      return;
+    }
+
+    if (prevWs === 'godown' && ws !== 'godown' && AppState._prevHorizonBeforeGodown === 'day') {
+      const prevDayKey = AppState._godownMonthSwitchedFromDay;
+      delete AppState._prevHorizonBeforeGodown;
+      delete AppState._godownMonthSwitchedFromDay;
+      AppState.horizonMode = 'day';
+      AppState.anchorDate = prevDayKey ? AppUtils.formatDateKeyToInput(prevDayKey) : AppState.anchorDate;
       syncStateToUrlHash();
       await window.refreshCurrentHorizon();
       return;
@@ -1114,6 +1153,14 @@
   // Helper to focus active search input (Fix 29)
   function focusActiveSearch() {
     const ws = AppState.activeWorkspace;
+    if (ws === 'trucks') {
+      const inp = document.getElementById('trucks-search-input');
+      if (inp) {
+        inp.focus();
+        inp.select();
+        return;
+      }
+    }
     const view = document.getElementById(`workspace-${ws}-content`);
     if (view) {
       const input = view.querySelector('.search-input');
