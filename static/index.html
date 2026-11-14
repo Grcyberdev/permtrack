@@ -18,7 +18,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261114_02">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261114_03">
 </head>
 <body>
 
@@ -45,6 +45,7 @@
         <button class="nav-tab-btn" data-ws="indents" onclick="switchWorkspace('indents')">Indents</button>
         <button class="nav-tab-btn" data-ws="parties" onclick="switchWorkspace('parties')">Retailers</button>
         <button class="nav-tab-btn" data-ws="godown" onclick="switchWorkspace('godown')">Godown</button>
+        <button class="nav-tab-btn" data-ws="trucks" onclick="switchWorkspace('trucks')">Trucks</button>
       </nav>
     </div>
 
@@ -134,6 +135,7 @@
     <div id="workspace-indents-content" class="workspace-view"></div>
     <div id="workspace-parties-content" class="workspace-view"></div>
     <div id="workspace-godown-content" class="workspace-view"></div>
+    <div id="workspace-trucks-content" class="workspace-view"></div>
   </main>
 
   <!-- Mobile Fixed Bottom Navigation Bar (< 768px) -->
@@ -157,6 +159,10 @@
     <button class="mobile-nav-item" data-ws="godown" onclick="switchWorkspace('godown')">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 4.24 4.24M14.83 9.17l4.24-4.24M14.83 14.83l4.24 4.24M9.17 14.83l-4.24 4.24"/></svg>
       <span>Godown</span>
+    </button>
+    <button class="mobile-nav-item" data-ws="trucks" onclick="switchWorkspace('trucks')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="1" y="3" width="15" height="13"></rect><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"></polygon><circle cx="5.5" cy="18.5" r="2.5"></circle><circle cx="18.5" cy="18.5" r="2.5"></circle></svg>
+      <span>Trucks</span>
     </button>
   </nav>
 
@@ -299,8 +305,8 @@
             <span class="shortcut-keys"><kbd class="shortcut-key">D</kbd> <kbd class="shortcut-key">W</kbd> <kbd class="shortcut-key">M</kbd></span>
           </div>
           <div class="shortcut-row">
-            <span class="shortcut-desc">Switch Workspaces (1 - 5)</span>
-            <span class="shortcut-keys"><kbd class="shortcut-key">1</kbd> - <kbd class="shortcut-key">5</kbd></span>
+            <span class="shortcut-desc">Switch Workspaces (1 - 6)</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">1</kbd> - <kbd class="shortcut-key">6</kbd></span>
           </div>
           <div class="shortcut-row">
             <span class="shortcut-desc">Toggle Shortcuts Reference</span>
@@ -347,17 +353,18 @@
   <div id="toast-container" class="toast-container"></div>
 
   <!-- Modular Frontend Architecture Scripts -->
-  <script src="/static/js/state.js?v=20261114_02"></script>
-  <script src="/static/js/utils.js?v=20261114_02"></script>
-  <script src="/static/js/api.js?v=20261114_02"></script>
-  <script src="/static/js/components.js?v=20261114_02"></script>
-  <script src="/static/js/workspace-pulse.js?v=20261114_02"></script>
-  <script src="/static/js/workspace-products.js?v=20261114_02"></script>
-  <script src="/static/js/workspace-indents.js?v=20261114_02"></script>
-  <script src="/static/js/workspace-parties.js?v=20261114_02"></script>
-  <script src="/static/js/workspace-godown.js?v=20261114_02"></script>
-  <script src="/static/js/exports.js?v=20261114_02"></script>
-  <script src="/static/js/app.js?v=20261114_02"></script>
+  <script src="/static/js/state.js?v=20261114_03"></script>
+  <script src="/static/js/utils.js?v=20261114_03"></script>
+  <script src="/static/js/api.js?v=20261114_03"></script>
+  <script src="/static/js/components.js?v=20261114_03"></script>
+  <script src="/static/js/workspace-pulse.js?v=20261114_03"></script>
+  <script src="/static/js/workspace-products.js?v=20261114_03"></script>
+  <script src="/static/js/workspace-indents.js?v=20261114_03"></script>
+  <script src="/static/js/workspace-parties.js?v=20261114_03"></script>
+  <script src="/static/js/workspace-godown.js?v=20261114_03"></script>
+  <script src="/static/js/workspace-trucks.js?v=20261114_03"></script>
+  <script src="/static/js/exports.js?v=20261114_03"></script>
+  <script src="/static/js/app.js?v=20261114_03"></script>
 
 </body>
 </html>

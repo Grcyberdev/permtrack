@@ -149,6 +149,56 @@ const AppAPI = {
   async fetchBackupsList() {
     const resp = await this.fetchWithAuth('/api/backups');
     return await resp.json();
+  },
+
+  // Workspace 6: Trucks Endorsements API
+  async fetchTruckEndorsements(force = false) {
+    AppState.isLoadingTrucks = true;
+    try {
+      const resp = await this.fetchWithAuth(`/api/trucks?force=${force ? 'true' : 'false'}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}: Failed to fetch truck endorsements`);
+      const data = await resp.json();
+      AppState.trucksData = data;
+      return data;
+    } finally {
+      AppState.isLoadingTrucks = false;
+    }
+  },
+
+  async updateTruckStatus(sheetName, truckNumber, endorsementDate, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null) {
+    const payload = {
+      sheet_name: sheetName,
+      truck_number: truckNumber,
+      endorsement_date: endorsementDate,
+      new_status: newStatus,
+      date_arrived: dateArrived,
+      date_completed: dateCompleted,
+      incident_note: incidentNote
+    };
+    const resp = await this.fetchWithAuth('/api/trucks/update-status', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}: Failed to update truck status`);
+    }
+    const res = await resp.json();
+    if (res.data) {
+      AppState.trucksData = res.data;
+    }
+    return res;
+  },
+
+  async syncSalesSheet() {
+    const resp = await this.fetchWithAuth('/api/trucks/sync-sales-sheet', {
+      method: 'POST'
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}: Failed to sync sales sheet`);
+    }
+    return await resp.json();
   }
 };
 

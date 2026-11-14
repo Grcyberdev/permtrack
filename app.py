@@ -37,6 +37,7 @@ from reconciler import (
 )
 import automation_utils
 import auth
+import sheets_sync
 
 app = FastAPI(title="PermTrack - Assam Excise Revenue Tracker")
 
@@ -1332,8 +1333,10 @@ async def save_godown_reconciliation(request: Request):
             return JSONResponse(status_code=400, content={"error": "Invalid godown cases number"})
             
     try:
-        with open(filepath, "w", encoding="utf-8") as f:
+        tmp_filepath = f"{filepath}.tmp.{os.getpid()}"
+        with open(tmp_filepath, "w", encoding="utf-8") as f:
             json.dump(recon_data, f, indent=2)
+        os.replace(tmp_filepath, filepath)
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Failed to save reconciliation: {e}"})
         
@@ -2839,6 +2842,111 @@ async def admin_sync_seed_data(request: Request):
     force = request.query_params.get("force", "").lower() in ["true", "1", "yes"]
     res = sync_bundled_data(force=force)
     return JSONResponse(content=res)
+
+# ==============================================================================
+# WORKSPACE 6: TRUCK ENDORSEMENTS & GOOGLE SHEETS LIVE INTEGRATION
+# ==============================================================================
+
+@app.get("/api/trucks")
+async def get_truck_endorsements_endpoint(request: Request):
+    """
+    Returns live truck endorsements and KPI metrics from "Liqour Stock Data" Google Sheet.
+    Includes IMFL, Beer, and Country Spirit endorsements.
+    Cached for 60 seconds unless force=true.
+    """
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    force = request.query_params.get("force", "").lower() in ["true", "1", "yes"]
+    try:
+        data = sheets_sync.fetch_truck_endorsements(force=force)
+        return JSONResponse(content=data)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to fetch truck endorsements: {str(e)}"})
+
+@app.post("/api/trucks/update-status")
+async def update_truck_status_endpoint(request: Request):
+    """
+    1-Tap Mobile/Desktop Status Update for Truck Endorsements:
+    Updates status in 'Liqour Stock Data', auto-stamps dates in IST, applies row color, and re-sorts.
+    """
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        payload = await request.json()
+        sheet_name = payload.get("sheet_name", "Truck Endorsements")
+        truck_number = payload.get("truck_number")
+        endorsement_date = payload.get("endorsement_date")
+        new_status = payload.get("new_status")
+        date_arrived = payload.get("date_arrived")
+        date_completed = payload.get("date_completed")
+        incident_note = payload.get("incident_note")
+
+        if not truck_number or not new_status:
+            return JSONResponse(status_code=400, content={"error": "truck_number and new_status are required"})
+
+        res = sheets_sync.update_truck_status(
+            sheet_name=sheet_name,
+            truck_number=truck_number,
+            endorsement_date=endorsement_date,
+            new_status=new_status,
+            date_arrived=date_arrived,
+            date_completed=date_completed,
+            incident_note=incident_note
+        )
+        return JSONResponse(content={"status": "success", "data": res})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to update truck status: {str(e)}"})
+
+@app.post("/api/trucks/sync-sales-sheet")
+async def sync_sales_sheet_endpoint(request: Request):
+    """
+    Syncs the 'Sales' worksheet in 'Liqour Stock Data' Google Sheet directly from
+    PermTrack's verified historical excise dispatch records.
+    """
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        res = sheets_sync.sync_sales_sheet_from_permtrack()
+        return JSONResponse(content=res)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to sync sales sheet: {str(e)}"})
+
+@app.post("/api/webhook/upload-trucks")
+async def webhook_upload_trucks(request: Request):
+    """
+    Webhook endpoint for Autoliq GitHub Actions runners to push fresh truck endorsements or trigger cache invalidation.
+    """
+    try:
+        payload = await request.json()
+        secret = payload.get("secret")
+        expected_secret = (os.environ.get("WEBHOOK_SECRET") or os.environ.get("CRON_SECRET") or "").strip()
+        if not expected_secret:
+            cron_secret_file = os.path.join(automation_utils.get_data_dir(), ".cron_secret")
+            if os.path.exists(cron_secret_file):
+                try:
+                    with open(cron_secret_file, "r") as cf:
+                        k = cf.read().strip()
+                        if k: expected_secret = k
+                except Exception: pass
+        if not expected_secret:
+            return JSONResponse(status_code=503, content={"error": "Webhook secret not configured"})
+        if secret != expected_secret:
+            return JSONResponse(status_code=403, content={"error": "Invalid webhook secret authorization"})
+
+        res = sheets_sync.fetch_truck_endorsements(force=True)
+        return JSONResponse(content={
+            "status": "success",
+            "message": "Truck endorsements cache refreshed",
+            "total_trucks": res.get("kpis", {}).get("total_trucks", 0)
+        })
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Webhook processing error: {str(e)}"})
 
 if __name__ == "__main__":
     import uvicorn

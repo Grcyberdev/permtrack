@@ -51,7 +51,14 @@ const AppState = {
   // Scraper WebSocket & Logs
   scraperWs: null,
   scraperLogs: [],
-  isScraperRunning: false
+  isScraperRunning: false,
+
+  // Trucks Endorsements State (Workspace 6)
+  trucksData: null,
+  isLoadingTrucks: false,
+  truckSearchQuery: '',
+  truckCategoryFilter: 'ALL', // 'ALL' | 'BEER' | 'IMFL' | 'CS'
+  truckStatusTab: 'ALL'        // 'ALL' | 'ACTIVE' | 'UNLOADING' | 'NOT OPENED' | 'NOT ARRIVED' | 'COMPLETED'
 };
 
 window.AppState = AppState;

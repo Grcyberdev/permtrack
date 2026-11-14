@@ -147,7 +147,7 @@ const WorkspaceGodown = {
           const varBadge = renderVarianceBadge(d.difference);
           const initVal = (d.godown_cases !== null && d.godown_cases !== undefined) ? String(d.godown_cases) : '';
           const metaStr = (d.updated_by || d.updated_at)
-            ? `<div class="godown-updated-meta" id="godown-mobile-meta-${d.date_key}">Updated by ${AppUtils.escapeHtml(d.updated_by || 'User')}${d.updated_at ? ' • ' + AppUtils.escapeHtml(d.updated_at.slice(0, 16)) : ''}</div>`
+            ? `<div class="godown-updated-meta" id="godown-mobile-meta-${d.date_key}">Updated by ${AppUtils.escapeHtml(d.updated_by || 'User')}${d.updated_at ? ' • ' + AppUtils.escapeHtml(d.updated_at) : ''}</div>`
             : `<div class="godown-updated-meta" id="godown-mobile-meta-${d.date_key}" style="display:none;"></div>`;
 
           return `
@@ -240,7 +240,7 @@ const WorkspaceGodown = {
                 const varBadge = renderVarianceBadge(d.difference);
                 const initVal = (d.godown_cases !== null && d.godown_cases !== undefined) ? String(d.godown_cases) : '';
                 const metaStr = (d.updated_by || d.updated_at)
-                  ? `<div class="godown-updated-meta" id="godown-meta-${d.date_key}">Updated by ${AppUtils.escapeHtml(d.updated_by || 'User')}${d.updated_at ? ' • ' + AppUtils.escapeHtml(d.updated_at.slice(0, 16)) : ''}</div>`
+                  ? `<div class="godown-updated-meta" id="godown-meta-${d.date_key}">Updated by ${AppUtils.escapeHtml(d.updated_by || 'User')}${d.updated_at ? ' • ' + AppUtils.escapeHtml(d.updated_at) : ''}</div>`
                   : `<div class="godown-updated-meta" id="godown-meta-${d.date_key}" style="display:none;"></div>`;
 
                 return `
@@ -288,7 +288,7 @@ const WorkspaceGodown = {
             </tbody>
             <tfoot>
               <tr style="background:var(--bg-elevated);font-weight:700;border-top:1px solid var(--border-strong);">
-                <td colspan="6" style="text-align:right;text-transform:uppercase;font-size:0.75rem;color:var(--text-muted);">Totals:</td>
+                <td colspan="6" style="text-align:right;text-transform:uppercase;font-size:0.75rem;color:var(--text-muted);">Totals (${series.length} Days):</td>
                 <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(totalPortalCases)}</td>
                 <td class="cell-num" style="text-align:right;" id="godown-foot-physical">${hasAnyPhysical ? AppUtils.formatNumber(totalPhysicalCases) : '—'}</td>
                 <td class="cell-num" style="text-align:right;${hasAnyPhysical ? (Math.abs(netVariance) < 0.01 ? 'color:var(--status-success);' : (netVariance > 0 ? 'color:var(--accent-amber);' : 'color:var(--status-danger);')) : ''}" id="godown-foot-variance">
@@ -335,6 +335,10 @@ const WorkspaceGodown = {
 
     const val = input.value.trim();
     const casesVal = val === '' ? null : parseFloat(val);
+    if (val !== '' && isNaN(casesVal)) {
+      AppUtils.showToast('Please enter a valid number', 'warning');
+      return;
+    }
     const currentValStr = casesVal !== null ? String(casesVal) : '';
 
     // Prevent double POST on enter + blur if unchanged
@@ -349,7 +353,7 @@ const WorkspaceGodown = {
 
     try {
       // Fix 1: Call AppAPI.saveGodownEntry
-      await AppAPI.saveGodownEntry(dateKey, casesVal, '');
+      const res = await AppAPI.saveGodownEntry(dateKey, casesVal, '');
       input.dataset.lastSaved = currentValStr;
 
       // Sync the twin input (desktop vs mobile)
@@ -368,8 +372,13 @@ const WorkspaceGodown = {
         if (row) {
           row.godown_cases = casesVal;
           row.difference = casesVal !== null ? (casesVal - (row.cases || 0)) : null;
-          row.updated_by = (AppState.user && (AppState.user.name || AppState.user.username)) || 'User';
-          row.updated_at = new Date().toISOString();
+          if (casesVal === null) {
+            row.updated_by = null;
+            row.updated_at = null;
+          } else {
+            row.updated_by = (res && res.entry && res.entry.updated_by) || (AppState.user && (AppState.user.name || AppState.user.username)) || 'User';
+            row.updated_at = (res && res.entry && res.entry.updated_at) || new Date().toLocaleString();
+          }
 
           // Update variance badge & metadata in place (no full re-render)
           this.updateRowVarianceInPlace(dateKey, row);
@@ -407,19 +416,19 @@ const WorkspaceGodown = {
     if (mEl) mEl.innerHTML = renderBadge(row.difference);
 
     const metaStr = (row.updated_by || row.updated_at)
-      ? `Updated by ${AppUtils.escapeHtml(row.updated_by || 'User')}${row.updated_at ? ' • ' + AppUtils.escapeHtml(row.updated_at.slice(0, 16)) : ''}`
+      ? `Updated by ${row.updated_by || 'User'}${row.updated_at ? ' • ' + row.updated_at : ''}`
       : '';
 
     const dMeta = document.getElementById(`godown-meta-${dateKey}`);
-    if (dMeta && metaStr) {
+    if (dMeta) {
       dMeta.innerText = metaStr;
-      dMeta.style.display = 'block';
+      dMeta.style.display = metaStr ? 'block' : 'none';
     }
 
     const mMeta = document.getElementById(`godown-mobile-meta-${dateKey}`);
-    if (mMeta && metaStr) {
+    if (mMeta) {
       mMeta.innerText = metaStr;
-      mMeta.style.display = 'block';
+      mMeta.style.display = metaStr ? 'block' : 'none';
     }
   },
 
@@ -489,6 +498,10 @@ const WorkspaceGodown = {
   },
 
   async matchSingleDay(dateKey, portalCases) {
+    this._savingKeys = this._savingKeys || new Set();
+    if (this._savingKeys.has(dateKey)) return;
+    this._savingKeys.add(dateKey);
+
     const val = parseFloat(portalCases) || 0.0;
     const desktopInput = document.getElementById(`godown-input-${dateKey}`);
     const mobileInput = document.getElementById(`godown-mobile-input-${dateKey}`);
@@ -496,7 +509,7 @@ const WorkspaceGodown = {
     if (mobileInput) mobileInput.value = val.toFixed(2);
 
     try {
-      await AppAPI.saveGodownEntry(dateKey, val, 'Matched to portal');
+      const res = await AppAPI.saveGodownEntry(dateKey, val, 'Matched to portal');
       AppUtils.showToast(`Matched ${AppUtils.formatDateKeyToDisplay(dateKey)} to portal (${val} cs)`, 'success');
 
       if (desktopInput) desktopInput.dataset.lastSaved = String(val);
@@ -508,6 +521,8 @@ const WorkspaceGodown = {
         if (row) {
           row.godown_cases = val;
           row.difference = 0.0;
+          row.updated_by = (res && res.entry && res.entry.updated_by) || (AppState.user && (AppState.user.name || AppState.user.username)) || 'Portal Match';
+          row.updated_at = (res && res.entry && res.entry.updated_at) || new Date().toLocaleString();
           this.updateRowVarianceInPlace(dateKey, row);
         }
       }
@@ -515,6 +530,8 @@ const WorkspaceGodown = {
       this.updateTopCardsInPlace();
     } catch (e) {
       AppUtils.showToast('Failed to update entry: ' + e.message, 'danger');
+    } finally {
+      this._savingKeys.delete(dateKey);
     }
   },
 
@@ -534,18 +551,18 @@ const WorkspaceGodown = {
     let failCount = 0;
     const daysToMatch = data.daily_series.filter(d => !d.is_closed);
 
-    // Bounded concurrency pool (4 workers)
-    const concurrency = 4;
+    // Bounded concurrency pool (2 workers)
+    const concurrency = 2;
     let index = 0;
     const worker = async () => {
       while (index < daysToMatch.length) {
         const d = daysToMatch[index++];
         try {
-          await AppAPI.saveGodownEntry(d.date_key, d.cases, 'Batch matched to portal');
+          const res = await AppAPI.saveGodownEntry(d.date_key, d.cases, 'Batch matched to portal');
           d.godown_cases = d.cases;
           d.difference = 0.0;
-          d.updated_by = (AppState.user && (AppState.user.name || AppState.user.username)) || 'Portal Match';
-          d.updated_at = new Date().toISOString();
+          d.updated_by = (res && res.entry && res.entry.updated_by) || (AppState.user && (AppState.user.name || AppState.user.username)) || 'Portal Match';
+          d.updated_at = (res && res.entry && res.entry.updated_at) || new Date().toLocaleString();
           successCount++;
 
           const inpD = document.getElementById(`godown-input-${d.date_key}`);

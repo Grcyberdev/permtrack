@@ -74,7 +74,7 @@
       const end = p.get('end');
       const sub = p.get('sub');
 
-      if (['pulse', 'products', 'indents', 'parties', 'godown'].includes(ws)) {
+      if (['pulse', 'products', 'indents', 'parties', 'godown', 'trucks'].includes(ws)) {
         AppState.activeWorkspace = ws;
       }
       if (['day', 'week', 'month', 'range'].includes(mode)) {
@@ -858,6 +858,7 @@
     else if (ws === 'indents') WorkspaceIndents.render();
     else if (ws === 'parties') WorkspaceParties.render();
     else if (ws === 'godown') WorkspaceGodown.render();
+    else if (ws === 'trucks') WorkspaceTrucks.render();
   }
 
   window.renderActiveWorkspace = renderActiveWorkspace;
@@ -1205,8 +1206,8 @@
         window.setHorizonMode('week');
       } else if (e.key.toLowerCase() === 'm') {
         window.setHorizonMode('month');
-      } else if (['1', '2', '3', '4', '5'].includes(e.key)) {
-        const mapping = { '1': 'pulse', '2': 'products', '3': 'indents', '4': 'parties', '5': 'godown' };
+      } else if (['1', '2', '3', '4', '5', '6'].includes(e.key)) {
+        const mapping = { '1': 'pulse', '2': 'products', '3': 'indents', '4': 'parties', '5': 'godown', '6': 'trucks' };
         window.switchWorkspace(mapping[e.key]);
       } else if (e.key === 'Escape') {
         window.openDrawer(false);
