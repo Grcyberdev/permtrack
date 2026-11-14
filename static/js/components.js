@@ -412,7 +412,6 @@ const AppComponents = {
     text += `_Generated via PermTrack Enterprise Terminal_`;
     return text;
   }
-  }
 };
 
 window.AppComponents = AppComponents;
