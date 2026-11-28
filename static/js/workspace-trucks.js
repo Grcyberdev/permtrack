@@ -457,22 +457,30 @@ const WorkspaceTrucks = {
       const desktopTableHTML = `
         <div class="table-responsive desktop-table-view trucks-table-shell">
           <table class="data-table trucks-data-table">
+            <colgroup>
+              <col style="width:162px;">
+              <col style="width:190px;">
+              <col>
+              <col style="width:82px;">
+              <col style="width:128px;">
+              <col style="width:236px;">
+            </colgroup>
             <thead>
               <tr>
-                <th style="width:185px;cursor:pointer;" data-action="sort-trucks" data-col="truck" title="Sort by Truck #">
+                <th style="cursor:pointer;" data-action="sort-trucks" data-col="truck" title="Sort by Truck #">
                   Truck &amp; Endorsed ${this.renderSortIndicator('truck')}
                 </th>
-                <th style="width:225px;cursor:pointer;" data-action="sort-trucks" data-col="supplier" title="Sort by Supplier">
+                <th style="cursor:pointer;" data-action="sort-trucks" data-col="supplier" title="Sort by Supplier">
                   Supplier &amp; Brands ${this.renderSortIndicator('supplier')}
                 </th>
                 <th>Cargo Breakdown</th>
-                <th style="text-align:right;width:96px;cursor:pointer;" data-action="sort-trucks" data-col="cases" title="Sort by Total Cases">
+                <th style="text-align:right;cursor:pointer;" data-action="sort-trucks" data-col="cases" title="Sort by Total Cases">
                   Cases ${this.renderSortIndicator('cases')}
                 </th>
-                <th style="width:155px;cursor:pointer;" data-action="sort-trucks" data-col="endorsed" title="Sort by Endorsement Date">
-                  Timeline &amp; Aging ${this.renderSortIndicator('endorsed')}
+                <th style="cursor:pointer;" data-action="sort-trucks" data-col="endorsed" title="Sort by Endorsement Date">
+                  Timeline ${this.renderSortIndicator('endorsed')}
                 </th>
-                <th style="width:255px;cursor:pointer;" data-action="sort-trucks" data-col="status" title="Sort by Status">
+                <th style="cursor:pointer;" data-action="sort-trucks" data-col="status" title="Sort by Status">
                   Status &amp; Actions ${this.renderSortIndicator('status')}
                 </th>
               </tr>
@@ -818,7 +826,8 @@ const WorkspaceTrucks = {
       return `<div class="truck-bif-row"><span class="truck-bif-brand">${AppUtils.escapeHtml(entry)}</span></div>`;
     }).join('');
 
-    return `<div class="truck-bif-list">${rowsHTML}</div>`;
+    const isDense = entries.length >= 4;
+    return `<div class="truck-bif-list${isDense ? ' truck-bif-dense' : ''}">${rowsHTML}</div>`;
   },
 
   renderStatusSelect(t) {
