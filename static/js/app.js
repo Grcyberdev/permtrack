@@ -167,9 +167,25 @@
   function updateUserBadge() {
     const el = document.getElementById('user-profile-badge');
     if (el && AppState.user) {
+      const displayName = AppState.user.name || AppState.user.username || 'User';
+      const initials = displayName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map(w => w[0].toUpperCase())
+        .join('') || 'U';
       el.innerHTML = `
-        <span style="font-weight:600;font-size:0.8rem;color:var(--text-primary);">${AppUtils.escapeHtml(AppState.user.name || AppState.user.username)}</span>
-        <button onclick="handleLogout()" style="margin-left:8px;font-size:0.75rem;color:var(--text-muted);text-decoration:underline;background:none;border:none;cursor:pointer;">Logout</button>
+        <div class="user-badge-pill" title="${AppUtils.escapeHtml(displayName)}">
+          <span class="user-avatar-dot" aria-hidden="true">${AppUtils.escapeHtml(initials)}</span>
+          <span class="user-badge-name">${AppUtils.escapeHtml(displayName)}</span>
+          <button type="button" class="user-logout-btn" onclick="handleLogout()" title="Log out (${AppUtils.escapeHtml(displayName)})" aria-label="Log out">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+              <polyline points="16 17 21 12 16 7"/>
+              <line x1="21" y1="12" x2="9" y2="12"/>
+            </svg>
+          </button>
+        </div>
       `;
     }
   }
@@ -180,7 +196,13 @@
     const u = (document.getElementById('login-username').value || '').trim();
     const p = document.getElementById('login-password').value; // NOT trimmed
     const errEl = document.getElementById('login-error-msg');
+    const submitBtn = e && e.target ? e.target.querySelector('button[type="submit"]') : null;
+    const origBtnHTML = submitBtn ? submitBtn.innerHTML : '';
     if (errEl) errEl.innerText = '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = `<span style="display:inline-block;width:14px;height:14px;border:2px solid rgba(9,11,16,0.3);border-top-color:#090B10;border-radius:50%;animation:spin 0.7s linear infinite;margin-right:6px;"></span>Authenticating...`;
+    }
 
     try {
       await AppAPI.login(u, p);
@@ -191,6 +213,11 @@
       initScraperWebSocket();
     } catch (err) {
       if (errEl) errEl.innerText = err.message || 'Login failed';
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = origBtnHTML;
+      }
     }
   };
 
@@ -218,12 +245,175 @@
   }
 
   /**
+   * Portal Freshness Timestamp & On-Demand Refresh Controls
+   */
+  let freshnessTickerTimer = null;
+  let isPortalRefreshing = false;
+  let isPortalQuickSyncing = false;
+
+  function formatPortalElapsed(tsSeconds) {
+    if (!tsSeconds || !Number.isFinite(Number(tsSeconds))) return '';
+    const epochMs = Math.round(Number(tsSeconds) * 1000);
+    const diffSec = Math.max(0, Math.floor((Date.now() - epochMs) / 1000));
+    if (diffSec < 60) return 'just now';
+
+    try {
+      if (typeof Temporal !== 'undefined' && Temporal.Now && Temporal.Instant) {
+        const nowInst = Temporal.Now.instant();
+        const thenInst = Temporal.Instant.fromEpochMilliseconds(epochMs);
+        const dur = nowInst.since(thenInst, { largestUnit: 'hour', smallestUnit: 'minute' });
+        if (dur.hours >= 24) {
+          const days = Math.floor(dur.hours / 24);
+          const remHours = dur.hours % 24;
+          if (typeof Intl !== 'undefined' && typeof Intl.DurationFormat === 'function') {
+            const fmt = new Intl.DurationFormat(undefined, { style: 'narrow' });
+            return `${fmt.format({ days, hours: remHours || undefined })} ago`;
+          }
+          return remHours ? `${days}d ${remHours}h ago` : `${days}d ago`;
+        }
+        if (typeof Intl !== 'undefined' && typeof Intl.DurationFormat === 'function') {
+          const fmt = new Intl.DurationFormat(undefined, { style: 'narrow' });
+          return `${fmt.format(dur)} ago`;
+        }
+      }
+    } catch (_) {}
+
+    const mins = Math.floor(diffSec / 60);
+    const hours = Math.floor(mins / 60);
+    const days = Math.floor(hours / 24);
+    try {
+      if (typeof Intl !== 'undefined' && typeof Intl.DurationFormat === 'function') {
+        const fmt = new Intl.DurationFormat(undefined, { style: 'narrow' });
+        if (days > 0) return `${fmt.format({ days, hours: (hours % 24) || undefined })} ago`;
+        if (hours > 0) return `${fmt.format({ hours, minutes: (mins % 60) || undefined })} ago`;
+        return `${fmt.format({ minutes: mins })} ago`;
+      }
+    } catch (_) {}
+
+    if (days > 0) return (hours % 24) ? `${days}d ${hours % 24}h ago` : `${days}d ago`;
+    if (hours > 0) return (mins % 60) ? `${hours}h ${mins % 60}m ago` : `${hours}h ago`;
+    return `${mins}m ago`;
+  }
+
+  function refreshPortalRelativeTime() {
+    const ts = AppState.portalLastUpdatedTs;
+    const agoEl = document.getElementById('portal-last-updated-ago');
+    const dotEl = document.getElementById('portal-freshness-dot');
+    const modalEl = document.getElementById('sync-modal-last-updated');
+    if (!ts) {
+      if (agoEl) agoEl.textContent = '';
+      return;
+    }
+    const elapsed = formatPortalElapsed(ts);
+    if (agoEl) agoEl.textContent = elapsed ? `(${elapsed})` : '';
+
+    const ageMinutes = Math.max(0, (Date.now() - Number(ts) * 1000) / 60000);
+    if (dotEl) {
+      dotEl.className = `freshness-dot ${ageMinutes <= 60 ? 'fresh' : (ageMinutes <= 240 ? 'aging' : 'stale')}`;
+    }
+    if (modalEl && AppState.portalLastUpdatedFull) {
+      modalEl.textContent = `Last portal update: ${AppState.portalLastUpdatedFull}${elapsed ? ` (${elapsed})` : ''}`;
+    }
+  }
+
+  function updatePortalFreshnessUI(data) {
+    if (!data) return;
+    if (data.last_updated_ts !== undefined) {
+      AppState.portalLastUpdatedTs = data.last_updated_ts;
+    }
+    if (data.last_updated) {
+      AppState.portalLastUpdatedDisplay = data.last_updated;
+    }
+    if (data.last_updated_full) {
+      AppState.portalLastUpdatedFull = data.last_updated_full;
+    }
+    if (data.last_updated_iso) {
+      AppState.portalLastUpdatedIso = data.last_updated_iso;
+    }
+
+    const timeEl = document.getElementById('portal-last-updated-time');
+    const metaEl = document.getElementById('portal-freshness-meta');
+    if (timeEl) {
+      timeEl.textContent = AppState.portalLastUpdatedDisplay || 'Not synced yet';
+      if (AppState.portalLastUpdatedIso) {
+        timeEl.setAttribute('datetime', AppState.portalLastUpdatedIso);
+      }
+    }
+    if (metaEl && AppState.portalLastUpdatedFull) {
+      metaEl.title = `Last Assam Excise portal update: ${AppState.portalLastUpdatedFull}`;
+    }
+    refreshPortalRelativeTime();
+
+    if (!freshnessTickerTimer) {
+      freshnessTickerTimer = setInterval(refreshPortalRelativeTime, 30000);
+    }
+  }
+
+  window.refreshPortalData = async function() {
+    if (!AppState.isAuthenticated || isPortalRefreshing) return;
+    isPortalRefreshing = true;
+    const btn = document.getElementById('portal-refresh-btn');
+    if (btn) {
+      btn.classList.add('is-spinning');
+      btn.setAttribute('aria-busy', 'true');
+      btn.setAttribute('aria-disabled', 'true');
+    }
+    try {
+      await window.refreshCurrentHorizon(true, true);
+      if (AppState.activeWorkspace === 'trucks' && typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks.refreshFleet) {
+        await WorkspaceTrucks.refreshFleet();
+      }
+    } finally {
+      isPortalRefreshing = false;
+      if (btn) {
+        btn.classList.remove('is-spinning');
+        btn.removeAttribute('aria-busy');
+        btn.removeAttribute('aria-disabled');
+      }
+    }
+  };
+
+  window.triggerPortalSyncQuick = async function() {
+    if (!AppState.isAuthenticated || isPortalQuickSyncing) return;
+    isPortalQuickSyncing = true;
+    const btn = document.getElementById('portal-sync-now-btn');
+    const labelSpan = btn ? btn.querySelector('span') : null;
+    if (btn) {
+      btn.classList.add('is-syncing');
+      btn.setAttribute('aria-busy', 'true');
+      btn.setAttribute('aria-disabled', 'true');
+    }
+    if (labelSpan) labelSpan.textContent = 'Syncing…';
+    try {
+      AppUtils.showToast('Triggering live Assam Excise portal sync…', 'info');
+      const res = await AppAPI.triggerScraper();
+      if (res && res.error) {
+        throw new Error(res.error);
+      }
+      appendScraperLog('🚀 Live portal sync triggered from top bar.\n');
+      AppUtils.showToast('Portal sync started — data will refresh automatically once complete.', 'success');
+    } catch (e) {
+      AppUtils.showToast('Failed to trigger portal sync: ' + (e.message || e), 'danger');
+    } finally {
+      setTimeout(() => {
+        isPortalQuickSyncing = false;
+        if (btn) {
+          btn.classList.remove('is-syncing');
+          btn.removeAttribute('aria-busy');
+          btn.removeAttribute('aria-disabled');
+        }
+        if (labelSpan) labelSpan.textContent = 'Sync Portal';
+      }, 3000);
+    }
+  };
+
+  /**
    * Main Horizon Loader & Workspace Synchronizer
    */
   let activeHorizonAbortController = null;
   let horizonRequestSeq = 0;
 
-  window.refreshCurrentHorizon = async function(showLoadingToast = false) {
+  window.refreshCurrentHorizon = async function(showLoadingToast = false, forceRefresh = false) {
     if (!AppState.isAuthenticated) return;
 
     if (activeHorizonAbortController) {
@@ -238,13 +428,23 @@
     if (ind) ind.innerText = 'Syncing...';
     if (bar) bar.classList.add('active');
 
+    if (!AppState.movementData) {
+      const ws = AppState.activeWorkspace || 'pulse';
+      const contentEl = document.getElementById(`workspace-${ws}-content`);
+      if (contentEl && typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton) {
+        const skelType = ws === 'pulse' ? 'pulse' : 'table';
+        contentEl.innerHTML = AppComponents.renderSkeleton(skelType);
+      }
+    }
+
     try {
       const data = await AppAPI.fetchMovementAnalytics(
         AppState.horizonMode,
         AppState.anchorDate,
         AppState.customStartDate,
         AppState.customEndDate,
-        controller.signal
+        controller.signal,
+        forceRefresh
       );
 
       if (reqId !== horizonRequestSeq || controller.signal.aborted) return;
@@ -256,6 +456,9 @@
       // Synchronize Header Time-Horizon Bar & Bounds
       renderHeaderHorizonBar(data.horizon);
 
+      // Update Portal Freshness Timestamp UI
+      updatePortalFreshnessUI(data);
+
       // Render Active Workspace
       renderActiveWorkspace();
 
@@ -266,11 +469,12 @@
         ind.innerText = 'Live';
         const syncBtn = document.getElementById('sync-console-btn');
         if (syncBtn) {
-          syncBtn.title = `Assam State Excise Live Terminal • Last synced: ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+          syncBtn.title = `Assam State Excise Live Terminal • Portal updated: ${data.last_updated_full || data.last_updated || 'Live'}`;
         }
       }
       if (showLoadingToast) {
-        AppUtils.showToast('Data refreshed successfully', 'success');
+        const updatedSuffix = data.last_updated ? ` (Last update: ${data.last_updated})` : '';
+        AppUtils.showToast(`Portal refreshed${updatedSuffix}`, 'success');
       }
     } catch (e) {
       if (e && e.name === 'AbortError') return;
@@ -862,6 +1066,23 @@
     });
   };
 
+  window.resetActiveFilters = function() {
+    AppState.categoryFilter = 'ALL';
+    AppState.productSearchQuery = '';
+    AppState.indentSearchQuery = '';
+    AppState.partySearchQuery = '';
+    AppState.trucksSearchQuery = '';
+    AppState.godownSearchQuery = '';
+    if (typeof WorkspaceTrucks !== 'undefined') {
+      WorkspaceTrucks._searchQuery = '';
+      WorkspaceTrucks._activeStatusTab = 'ALL';
+    }
+    window.syncCategoryFilterChips();
+    syncStateToUrlHash();
+    renderActiveWorkspace();
+    AppUtils.showToast('Search & filters cleared', 'info');
+  };
+
   /**
    * Workspace Switcher (Fix 31: Day mode switch to month when opening Godown)
    */
@@ -947,6 +1168,21 @@
     subEl.innerText = `Challan: ${g.challanDate} • Transit Pass: ${g.transitPass || 'Pending'}`;
 
     bodyEl.innerHTML = `
+      <div class="drawer-action-bar">
+        <button class="action-btn" data-action="copy-pass" data-val="${AppUtils.escapeHtml(g.transitPass || g.permitNumber || '')}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>Copy Pass #</span>
+        </button>
+        <button class="action-btn" data-action="copy-vehicle" data-val="${AppUtils.escapeHtml(g.vehicleNumber || '')}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>Copy Vehicle #</span>
+        </button>
+        <button class="action-btn" data-action="print-slip" style="background:var(--accent-amber);color:#090B10;font-weight:700;border-color:transparent;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+          <span>Print Slip</span>
+        </button>
+      </div>
+
       <div class="drawer-section">
         <div class="drawer-section-title">Official Pass & Transport Identifiers</div>
         <div class="detail-key-value-grid">
@@ -961,20 +1197,7 @@
         </div>
       </div>
 
-      <div style="display:flex;gap:0.5rem;margin-bottom:1.5rem;flex-wrap:wrap;">
-        <button class="action-btn" data-action="copy-pass" data-val="${AppUtils.escapeHtml(g.transitPass || g.permitNumber || '')}">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          <span>Copy Pass #</span>
-        </button>
-        <button class="action-btn" data-action="copy-vehicle" data-val="${AppUtils.escapeHtml(g.vehicleNumber || '')}">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          <span>Copy Vehicle #</span>
-        </button>
-        <button class="action-btn" data-action="print-slip" style="background:var(--accent-amber);color:#090B10;font-weight:700;">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
-          <span>Print Slip</span>
-        </button>
-      </div>
+      <div class="drawer-divider"></div>
 
       <div class="drawer-section">
         <div class="drawer-section-title">Itemised Products (${g.lines.length} SKUs • ${AppUtils.formatNumber(g.totalEqCases)} cs)</div>
@@ -1133,8 +1356,62 @@
     if (backdrop && drawer) {
       backdrop.classList.toggle('open', open);
       drawer.classList.toggle('open', open);
+      if (open) {
+        drawer.style.transform = '';
+        initDrawerSwipeClose(drawer);
+      }
     }
   };
+
+  function initDrawerSwipeClose(drawer) {
+    if (drawer._swipeInitialized) return;
+    drawer._swipeInitialized = true;
+
+    const handle = drawer.querySelector('.drawer-drag-handle');
+    const header = drawer.querySelector('.drawer-header');
+    const targets = [handle, header].filter(Boolean);
+    let startY = 0;
+    let currentY = 0;
+    let dragging = false;
+
+    const onStart = (e) => {
+      if (window.innerWidth > 768) return;
+      if (!e.touches || e.touches.length !== 1) return;
+      startY = e.touches[0].clientY;
+      currentY = startY;
+      dragging = true;
+      drawer.style.transition = 'none';
+    };
+
+    const onMove = (e) => {
+      if (!dragging || !e.touches || e.touches.length !== 1) return;
+      currentY = e.touches[0].clientY;
+      const dy = Math.max(0, currentY - startY);
+      if (dy > 0) {
+        drawer.style.transform = `translateY(${dy}px)`;
+      }
+    };
+
+    const onEnd = () => {
+      if (!dragging) return;
+      dragging = false;
+      drawer.style.transition = '';
+      const dy = currentY - startY;
+      if (dy > 80) {
+        drawer.style.transform = '';
+        window.openDrawer(false);
+      } else {
+        drawer.style.transform = '';
+      }
+    };
+
+    targets.forEach(t => {
+      t.addEventListener('touchstart', onStart, { passive: true });
+      t.addEventListener('touchmove', onMove, { passive: true });
+      t.addEventListener('touchend', onEnd, { passive: true });
+      t.addEventListener('touchcancel', onEnd, { passive: true });
+    });
+  }
 
   window.closeAllDrawers = function() {
     window.openDrawer(false);
@@ -1277,6 +1554,9 @@
         window.setHorizonMode('week');
       } else if (e.key.toLowerCase() === 'm') {
         window.setHorizonMode('month');
+      } else if (e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        window.refreshPortalData();
       } else if (['1', '2', '3', '4', '5', '6'].includes(e.key)) {
         const mapping = { '1': 'pulse', '2': 'products', '3': 'indents', '4': 'parties', '5': 'godown', '6': 'trucks' };
         window.switchWorkspace(mapping[e.key]);

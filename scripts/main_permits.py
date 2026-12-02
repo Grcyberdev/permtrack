@@ -1111,10 +1111,12 @@ def load_completed_cache(target_date, lookback_days=7):
                         seen_indents.add(pmt_k)
             except Exception: pass
             
-    # If running on remote/ephemeral runner and FLY_APP_URL is available, ALWAYS fetch cache from Fly.io
+    # If running on remote/ephemeral runner and FLY_APP_URL is available, fetch cache from Fly.io
+    # UNLESS SKIP_FLY_SYNC is enabled (decoupled GitHub data-store mode hydrates config/ directly without waking Fly.io).
+    skip_fly_sync = os.environ.get("SKIP_FLY_SYNC", "").lower() in ("1", "true", "yes")
     fly_url = os.environ.get("FLY_APP_URL", "").rstrip("/")
     webhook_sec = os.environ.get("WEBHOOK_SECRET") or os.environ.get("CRON_SECRET")
-    if fly_url and webhook_sec:
+    if not skip_fly_sync and fly_url and webhook_sec:
         if not fly_url.startswith("http"):
             fly_url = f"https://{fly_url}"
         try:
@@ -1122,7 +1124,7 @@ def load_completed_cache(target_date, lookback_days=7):
             d_param = target_date.strftime("%d-%m-%Y")
             res = requests.get(
                 f"{fly_url}/api/backup/cached-indents",
-                params={"date": d_param, "lookback_days": lookback_days, "secret": webhook_sec},
+                params={"date": d_param, "lookback_days": lookback_days},
                 headers={"X-Cron-Secret": webhook_sec, "Authorization": f"Bearer {webhook_sec}"},
                 timeout=15
             )
@@ -1701,7 +1703,13 @@ def run_scraper_for_credentials(username, password, target_date, bond_type, head
     return pending_records, completed_records, overall_success, total_extraction_errors
 
 def upload_results_to_server(reconciled_records, target_date, has_errors=False, failed_bonds=None):
-    """Pushes verified scraped records to Fly.io live dashboard."""
+    """Pushes verified scraped records to Fly.io live dashboard (skipped in decoupled data-store mode unless NOTIFY_FLY=true)."""
+    skip_fly_sync = os.environ.get("SKIP_FLY_SYNC", "").lower() in ("1", "true", "yes")
+    notify_fly = os.environ.get("NOTIFY_FLY", "").lower() in ("1", "true", "yes")
+    if skip_fly_sync and not notify_fly:
+        print("☁️ Decoupled data-store mode active (SKIP_FLY_SYNC=1): skipping Fly.io webhook push so Fly stays asleep.")
+        return True
+
     fly_app_url = os.environ.get("FLY_APP_URL")
     webhook_secret = os.environ.get("WEBHOOK_SECRET") or os.environ.get("CRON_SECRET")
     date_str = target_date.strftime("%d-%b-%Y")
@@ -1924,8 +1932,19 @@ def main():
         ]
         with open(os.path.join(backup_dir, timestamp_file), "w") as f:
             json.dump(target_records_to_save, f, indent=4)
-        with open(os.path.join(backup_dir, latest_file), "w") as f:
-            json.dump(target_records_to_save, f, indent=4)
+        # Protect backup_permits_latest.json from historical backfills
+        existing_dates = []
+        for bf in glob.glob(os.path.join(backup_dir, "backup_permits_*.json")):
+            bn = os.path.basename(bf)
+            if bn == latest_file:
+                continue
+            parts = bn.split("_")
+            if len(parts) >= 3 and len(parts[2]) == 8 and parts[2].isdigit():
+                existing_dates.append(parts[2])
+        max_existing_date = max(existing_dates) if existing_dates else ""
+        if target_date_key >= max_existing_date:
+            with open(os.path.join(backup_dir, latest_file), "w") as f:
+                json.dump(target_records_to_save, f, indent=4)
             
         print(f"💾 Reconciled data backed up locally to {backup_dir}.")
     except Exception as e:

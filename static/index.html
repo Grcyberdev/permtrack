@@ -18,7 +18,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261128_01">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261202_01">
 </head>
 <body>
   <div id="top-loading-bar" class="top-loading-bar" aria-hidden="true"></div>
@@ -116,15 +116,34 @@
     </div>
   </header>
 
-  <!-- Global Subtle Category Filter Bar -->
+  <!-- Global Subtle Category Filter Bar & Portal Freshness Strip -->
   <div class="category-filter-strip">
     <div class="category-filter-inner">
-      <span class="cat-filter-label">Filter:</span>
-      <div class="category-chips">
-        <button class="chip-btn active" data-cat="ALL" onclick="setCategoryFilter('ALL')">All Categories</button>
-        <button class="chip-btn" data-cat="BEER" onclick="setCategoryFilter('BEER')"><span class="cat-dot dot-beer"></span>Beer</button>
-        <button class="chip-btn" data-cat="IMFL" onclick="setCategoryFilter('IMFL')"><span class="cat-dot dot-imfl"></span>IMFL Spirits</button>
-        <button class="chip-btn" data-cat="CS" onclick="setCategoryFilter('CS')"><span class="cat-dot dot-cs"></span>Country Spirit</button>
+      <div class="category-filter-left">
+        <span class="cat-filter-label">Filter:</span>
+        <div class="category-chips">
+          <button class="chip-btn active" data-cat="ALL" onclick="setCategoryFilter('ALL')">All Categories</button>
+          <button class="chip-btn" data-cat="BEER" onclick="setCategoryFilter('BEER')"><span class="cat-dot dot-beer"></span>Beer</button>
+          <button class="chip-btn" data-cat="IMFL" onclick="setCategoryFilter('IMFL')"><span class="cat-dot dot-imfl"></span>IMFL Spirits</button>
+          <button class="chip-btn" data-cat="CS" onclick="setCategoryFilter('CS')"><span class="cat-dot dot-cs"></span>Country Spirit</button>
+        </div>
+      </div>
+
+      <div class="portal-freshness-group">
+        <span class="freshness-meta" id="portal-freshness-meta" title="Last time the Assam Excise portal data was updated">
+          <span class="freshness-dot" id="portal-freshness-dot" aria-hidden="true"></span>
+          <span class="freshness-prefix">Updated</span>
+          <time id="portal-last-updated-time" datetime="">Loading…</time>
+          <span id="portal-last-updated-ago" class="freshness-ago"></span>
+        </span>
+        <button type="button" class="action-btn btn-refresh-portal" id="portal-refresh-btn" onclick="refreshPortalData()" aria-label="Refresh portal data" title="Reload latest portal data (Shortcut: R)">
+          <svg class="refresh-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>Refresh</span>
+        </button>
+        <button type="button" class="action-btn btn-sync-excise" id="portal-sync-now-btn" onclick="triggerPortalSyncQuick()" aria-label="Sync Portal from Assam Excise" title="Fetch fresh permit data from Assam State Excise portal now">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          <span>Sync Portal</span>
+        </button>
       </div>
     </div>
   </div>
@@ -247,6 +266,7 @@
                 <span id="sync-job-progress" style="font-family:var(--font-mono);font-size:0.75rem;color:var(--accent-amber);font-weight:700;"></span>
               </div>
               <div id="sync-job-details" style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;">Standby</div>
+              <div id="sync-modal-last-updated" style="font-size:0.72rem;color:var(--text-secondary);margin-top:3px;">Last portal update: —</div>
             </div>
           </div>
           <button id="sync-cancel-btn" class="action-btn" style="display:none;background:var(--status-danger-bg);color:var(--status-danger);border-color:transparent;font-size:0.75rem;" onclick="cancelSyncJob()">
@@ -308,6 +328,10 @@
           <div class="shortcut-row">
             <span class="shortcut-desc">Switch Workspaces (1 - 6)</span>
             <span class="shortcut-keys"><kbd class="shortcut-key">1</kbd> - <kbd class="shortcut-key">6</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Refresh Portal Data</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">R</kbd></span>
           </div>
           <div class="shortcut-row">
             <span class="shortcut-desc">Toggle Shortcuts Reference</span>
@@ -410,7 +434,7 @@
   <!-- Modular Frontend Architecture Scripts -->
   <script src="/static/js/state.js?v=20261128_01"></script>
   <script src="/static/js/utils.js?v=20261128_01"></script>
-  <script src="/static/js/api.js?v=20261128_01"></script>
+  <script src="/static/js/api.js?v=20261202_01"></script>
   <script src="/static/js/components.js?v=20261128_01"></script>
   <script src="/static/js/workspace-pulse.js?v=20261128_01"></script>
   <script src="/static/js/workspace-products.js?v=20261128_01"></script>
@@ -419,7 +443,7 @@
   <script src="/static/js/workspace-godown.js?v=20261128_01"></script>
   <script src="/static/js/workspace-trucks.js?v=20261128_01"></script>
   <script src="/static/js/exports.js?v=20261128_01"></script>
-  <script src="/static/js/app.js?v=20261128_01"></script>
+  <script src="/static/js/app.js?v=20261202_01"></script>
 
 </body>
 </html>

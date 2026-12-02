@@ -18,6 +18,9 @@ on:
         required: false
         default: '7'
 
+permissions:
+  contents: write
+
 concurrency:
   group: permit-scraper-${{ github.event.inputs.date || github.event.inputs.target_date || github.event.client_payload.date || github.event.client_payload.target_date || 'live' }}
   cancel-in-progress: false
@@ -30,6 +33,18 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Hydrate Permit Backups from GitHub data-store (Zero Fly.io Wakes)
+        run: |
+          if git fetch --depth=1 origin data-store:refs/remotes/origin/data-store 2>/dev/null; then
+            mkdir -p /tmp/ds_pull
+            git archive origin/data-store | tar -x -C /tmp/ds_pull
+            cp -f /tmp/ds_pull/backup_permits_*.json config/ 2>/dev/null || true
+            COUNT=$(ls -1 /tmp/ds_pull/backup_permits_*.json 2>/dev/null | wc -l)
+            echo "☁️ Hydrated ${COUNT} backup files from data-store branch into config/."
+          else
+            echo "ℹ️ data-store branch not initialized yet; starting from bundled config/."
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -63,6 +78,8 @@ jobs:
           SCRAPER_API_KEY: ${{ secrets.SCRAPER_API_KEY }}
           INDIAN_PROXY: ${{ env.INDIAN_PROXY }}
           USE_INDIAN_PROXY: ${{ env.USE_INDIAN_PROXY }}
+          SKIP_FLY_SYNC: "1"
+          NOTIFY_FLY: ${{ github.event.client_payload.notify_fly || 'false' }}
           PYTHONUNBUFFERED: "1"
         run: |
           TARGET_DATE="${{ github.event.client_payload.date || github.event.client_payload.target_date || github.event.inputs.date || '' }}"
@@ -82,6 +99,25 @@ jobs:
           
           echo "🚀 Executing: $CMD"
           eval $CMD
+
+      - name: Publish Updated Backups to GitHub data-store Branch
+        if: success()
+        run: |
+          rm -rf /tmp/ds_stage
+          mkdir -p /tmp/ds_stage
+          cp -f config/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
+          python scripts/datastore_sync.py build-manifest /tmp/ds_stage --prune
+
+          cd /tmp/ds_stage
+          git init -q
+          git config user.name "PermTrack Bot"
+          git config user.email "permtrack-bot@users.noreply.github.com"
+          git checkout -q --orphan data-store
+          git add -A
+          git commit -q -m "chore(data-store): update permit backups $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force origin HEAD:refs/heads/data-store
+          echo "☁️ Published compact single-commit snapshot to origin/data-store."
 
       - name: Upload Scraped JSON Artifact & Screenshots
         uses: actions/upload-artifact@v4

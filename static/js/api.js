@@ -72,13 +72,14 @@ const AppAPI = {
     }
   },
 
-  async fetchMovementAnalytics(mode = 'day', date = null, startDate = null, endDate = null, signal = null) {
+  async fetchMovementAnalytics(mode = 'day', date = null, startDate = null, endDate = null, signal = null, forceRefresh = false) {
     AppState.isLoadingMovement = true;
     const params = new URLSearchParams();
     params.set('mode', mode);
     if (date) params.set('date', date);
     if (startDate) params.set('start_date', startDate);
     if (endDate) params.set('end_date', endDate);
+    if (forceRefresh) params.set('refresh', '1');
 
     try {
       const fetchOpts = signal ? { signal } : {};
@@ -196,17 +197,6 @@ const AppAPI = {
       AppState.trucksData = res.data;
     }
     return res;
-  },
-
-  async syncSalesSheet() {
-    const resp = await this.fetchWithAuth('/api/trucks/sync-sales-sheet', {
-      method: 'POST'
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      throw new Error(err.error || `HTTP ${resp.status}: Failed to sync sales sheet`);
-    }
-    return await resp.json();
   }
 };
 

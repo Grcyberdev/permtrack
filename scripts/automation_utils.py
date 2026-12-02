@@ -4,23 +4,12 @@ import sys
 import os
 import shutil
 import glob
-from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from webdriver_manager.chrome import ChromeDriverManager
 import requests
 import urllib.parse
 import json
-try:
-    from PIL import Image, ImageOps, ImageFilter
-    import ddddocr
-except ImportError as e:
-    # Fallback if dependencies aren't installed yet
-    print(f"⚠️ Warning: OCR dependencies check failed: {e}")
-    Image = None
-    ddddocr = None
+
+# Heavy scraper/OCR dependencies (selenium, webdriver_manager, PIL, ddddocr/onnxruntime)
+# are imported lazily inside the scraper functions so the web server does not load them into RAM.
 
 # CRITICAL: Global Timeout for Slow Server/Network
 # This must affect urllib3 inside Selenium and requests
@@ -299,6 +288,10 @@ def setup_driver(headless=False):
     Initializes and returns a Selenium WebDriver.
     Includes Retry Logic for slow servers.
     """
+    from selenium import webdriver
+    from selenium.webdriver.chrome.service import Service
+    from webdriver_manager.chrome import ChromeDriverManager
+
     # Load config to check for Proxy
     config = load_config()
     
@@ -516,6 +509,10 @@ def solve_captcha_ocr(driver, captcha_element_id="loginCaptcha"):
     except ImportError:
         ddddocr = None
 
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.webdriver.support import expected_conditions as EC
+
     if not ddddocr:
         print("⚠️ ddddocr not installed. Will fallback to manual entry.")
         has_ddddocr = False
@@ -586,6 +583,7 @@ def solve_captcha_ocr(driver, captcha_element_id="loginCaptcha"):
 
             if not image_bytes:
                 print(f"   ⚠️ Element screenshot failed: {e_ss}. Using Full Page Crop fallback...")
+                from PIL import Image
                 full_screenshot_path = "full_page_debug.png"
                 driver.save_screenshot(full_screenshot_path)
                 image = Image.open(full_screenshot_path)
@@ -646,6 +644,7 @@ def is_logged_in(driver):
     Strictly checks if the current session is authenticated/logged in.
     Guarantees NO false positives on the login page.
     """
+    from selenium.webdriver.common.by import By
     try:
         url = (driver.current_url or "").lower()
         if "site/login" in url or "site%2flogin" in url:

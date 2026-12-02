@@ -1,5 +1,6 @@
 import os
 import sys
+import gc
 import json
 import glob
 import asyncio
@@ -7,6 +8,7 @@ import argparse
 import re
 import threading
 import tempfile
+from collections import OrderedDict
 from typing import Optional, Dict, Any, List, Tuple, Set
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
@@ -42,6 +44,7 @@ from reconciler import (
 import automation_utils
 import auth
 import sheets_sync
+import datastore_sync
 
 app = FastAPI(title="PermTrack - Assam Excise Revenue Tracker")
 
@@ -172,6 +175,14 @@ async def on_startup():
         sync_bundled_data()
     except Exception as e:
         print(f"⚠️ Startup sync failed: {e}")
+    try:
+        res = datastore_sync.sync_from_github_datastore(automation_utils.get_data_dir(), force=True)
+        if res.get("updated_files"):
+            _FILE_RECORDS_CACHE.clear()
+            _RECONCILED_PENDING_CACHE.clear()
+            _MOVEMENT_RESPONSE_CACHE.clear()
+    except Exception as e_ds:
+        print(f"⚠️ Startup GitHub data-store sync warning: {e_ds}")
 
 # -------------------------------------------------------------
 # Authentication & Access Control Endpoints
@@ -628,17 +639,59 @@ def load_normalized_godown_recon(config_dir: str) -> Dict[str, Any]:
     except Exception:
         return {}
 
-_FILE_RECORDS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_FILE_RECORDS_CACHE: "OrderedDict[str, Tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
+_FILE_RECORDS_CACHE_MAX = 8
+_FILE_COMPLETED_IIDS_CACHE: Dict[str, Tuple[float, Set[str]]] = {}
+
+def _extract_completed_iids(recs: List[Dict[str, Any]]) -> Set[str]:
+    completed: Set[str] = set()
+    for it in recs:
+        st = str(it.get("Status") or "").strip().upper()
+        tp = str(it.get("Transit Pass") or "").strip().upper()
+        if st == "COMPLETED" or tp.startswith("TP"):
+            completed.add(get_unique_indent_id(it))
+    return completed
+
+def get_cached_completed_iids(filepath: str) -> Set[str]:
+    """
+    Lightweight cache of completed indent IDs per backup file (tiny memory footprint vs full JSON dicts).
+    """
+    try:
+        mtime = os.path.getmtime(filepath)
+    except Exception:
+        mtime = 0.0
+    cached = _FILE_COMPLETED_IIDS_CACHE.get(filepath)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    if filepath in _FILE_RECORDS_CACHE and _FILE_RECORDS_CACHE[filepath][0] == mtime:
+        iids = _extract_completed_iids(_FILE_RECORDS_CACHE[filepath][1])
+        _FILE_COMPLETED_IIDS_CACHE[filepath] = (mtime, iids)
+        return iids
+    recs: List[Dict[str, Any]] = []
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            bdata = json.load(f)
+        if isinstance(bdata, list):
+            recs = bdata
+        elif isinstance(bdata, dict):
+            recs = (bdata.get("completed") or []) + (bdata.get("pending") or [])
+    except Exception:
+        recs = []
+    iids = _extract_completed_iids(recs)
+    _FILE_COMPLETED_IIDS_CACHE[filepath] = (mtime, iids)
+    return iids
 
 def get_cached_backup_records(filepath: str) -> List[Dict[str, Any]]:
     """
-    Caches parsed JSON records in memory, reloading only when the file's mtime changes.
+    Bounded LRU cache of parsed JSON records in memory, reloading when mtime changes.
+    Keeps RAM low on small Fly.io VMs by evicting least-recently-used backup files.
     """
     try:
         mtime = os.path.getmtime(filepath)
     except Exception:
         mtime = 0
     if filepath in _FILE_RECORDS_CACHE and _FILE_RECORDS_CACHE[filepath][0] == mtime:
+        _FILE_RECORDS_CACHE.move_to_end(filepath)
         return _FILE_RECORDS_CACHE[filepath][1]
     recs = []
     try:
@@ -651,6 +704,10 @@ def get_cached_backup_records(filepath: str) -> List[Dict[str, Any]]:
     except Exception:
         recs = []
     _FILE_RECORDS_CACHE[filepath] = (mtime, recs)
+    _FILE_RECORDS_CACHE.move_to_end(filepath)
+    _FILE_COMPLETED_IIDS_CACHE[filepath] = (mtime, _extract_completed_iids(recs))
+    while len(_FILE_RECORDS_CACHE) > _FILE_RECORDS_CACHE_MAX:
+        _FILE_RECORDS_CACHE.popitem(last=False)
     return recs
 
 _CACHED_SKU_RATES: Optional[Dict[str, float]] = None
@@ -699,7 +756,8 @@ def get_cached_sku_rates(config_dir: str) -> Dict[str, float]:
     _CACHED_SKU_RATES_LAST_CHECK = now
     return _CACHED_SKU_RATES
 
-_RECONCILED_PENDING_CACHE: Dict[Tuple[str, float], List[Dict[str, Any]]] = {}
+_RECONCILED_PENDING_CACHE: "OrderedDict[Tuple[str, float], List[Dict[str, Any]]]" = OrderedDict()
+_RECONCILED_PENDING_CACHE_MAX = 12
 
 def get_cached_reconciled_pending(
     target_recon_date_key: str,
@@ -736,6 +794,7 @@ def get_cached_reconciled_pending(
 
     cache_key = (target_recon_date_key, max(relevant_mtimes) if relevant_mtimes else 0.0)
     if cache_key in _RECONCILED_PENDING_CACHE:
+        _RECONCILED_PENDING_CACHE.move_to_end(cache_key)
         return [dict(r) for r in _RECONCILED_PENDING_CACHE[cache_key]]
 
     t_finfo = by_date[target_recon_date_key]
@@ -743,15 +802,10 @@ def get_cached_reconciled_pending(
     t_date_str = t_dt.strftime("%d-%b-%Y") if t_dt else None
     reconciled_target = reconcile_permits(raw_target_records, t_date_str, config_dir, lookback_days=7)
     
-    # Pre-collect all completed indents across all available backups
+    # Pre-collect all completed indents across all available backups using lightweight ID cache
     all_completed_iids = set()
     for _, finfo in by_date.items():
-        recs = get_cached_backup_records(finfo["filepath"])
-        for it in recs:
-            st = str(it.get("Status") or "").strip().upper()
-            tp = str(it.get("Transit Pass") or "").strip().upper()
-            if st == "COMPLETED" or tp.startswith("TP"):
-                all_completed_iids.add(get_unique_indent_id(it))
+        all_completed_iids.update(get_cached_completed_iids(finfo["filepath"]))
 
     pending_list = [
         r for r in reconciled_target
@@ -759,9 +813,10 @@ def get_cached_reconciled_pending(
         and get_unique_indent_id(r) not in all_completed_iids
     ]
 
-    if len(_RECONCILED_PENDING_CACHE) > 50:
-        _RECONCILED_PENDING_CACHE.clear()
     _RECONCILED_PENDING_CACHE[cache_key] = pending_list
+    _RECONCILED_PENDING_CACHE.move_to_end(cache_key)
+    while len(_RECONCILED_PENDING_CACHE) > _RECONCILED_PENDING_CACHE_MAX:
+        _RECONCILED_PENDING_CACHE.popitem(last=False)
     return [dict(r) for r in pending_list]
 
 def parse_flexible_date(date_str: Optional[str]) -> Optional[datetime]:
@@ -1374,8 +1429,35 @@ async def save_godown_reconciliation(request: Request):
         "entry": saved_entry
     })
 
-_MOVEMENT_RESPONSE_CACHE: Dict[Tuple, bytes] = {}
-_MOVEMENT_CACHE_MAX = 8
+_MOVEMENT_RESPONSE_CACHE: "OrderedDict[Tuple, bytes]" = OrderedDict()
+_MOVEMENT_CACHE_MAX = 4
+
+def _get_portal_last_updated_meta(config_dir: str, fallback_mtime: float = 0.0) -> Dict[str, Any]:
+    """
+    Returns exact portal data freshness metadata (epoch ts, IST ISO string, display label)
+    derived from the newest permit backup / latest webhook file in DATA_DIR.
+    """
+    latest_ts = fallback_mtime or 0.0
+    latest_path = os.path.join(config_dir, "backup_permits_latest.json")
+    try:
+        if os.path.exists(latest_path):
+            latest_ts = max(latest_ts, os.path.getmtime(latest_path))
+    except Exception:
+        pass
+    if latest_ts > 0:
+        dt_ist = datetime.fromtimestamp(latest_ts, tz=IST)
+        return {
+            "last_updated": dt_ist.strftime("%d %b, %I:%M %p"),
+            "last_updated_full": dt_ist.strftime("%d %b %Y, %I:%M:%S %p IST"),
+            "last_updated_ts": latest_ts,
+            "last_updated_iso": dt_ist.isoformat(timespec="seconds")
+        }
+    return {
+        "last_updated": "Not synced yet",
+        "last_updated_full": "No portal backup timestamp available",
+        "last_updated_ts": None,
+        "last_updated_iso": None
+    }
 
 def _get_movement_cache_signature(config_dir: str) -> Tuple:
     recon_path = os.path.join(config_dir, GODOWN_RECON_FILE)
@@ -1405,7 +1487,8 @@ async def get_movement_analytics(
     mode: str = "day",
     date: Optional[str] = None,
     start_date: Optional[str] = None,
-    end_date: Optional[str] = None
+    end_date: Optional[str] = None,
+    refresh: bool = False
 ):
     """
     Unified multi-horizon (Day / Week / Month / Custom Range) product and sales movement engine.
@@ -1423,7 +1506,7 @@ async def get_movement_analytics(
     }
 
     encoded_json = await run_in_threadpool(
-        _compute_movement_analytics_sync, mode, date, start_date, end_date
+        _compute_movement_analytics_sync, mode, date, start_date, end_date, refresh
     )
     return Response(content=encoded_json, media_type="application/json", headers=no_cache_headers)
 
@@ -1431,14 +1514,28 @@ def _compute_movement_analytics_sync(
     mode: str = "day",
     date: Optional[str] = None,
     start_date: Optional[str] = None,
-    end_date: Optional[str] = None
+    end_date: Optional[str] = None,
+    force_refresh: bool = False
 ) -> bytes:
     config_dir = automation_utils.get_data_dir()
+    try:
+        ds_res = datastore_sync.sync_from_github_datastore(config_dir, force=force_refresh)
+        if ds_res.get("updated_files"):
+            _FILE_RECORDS_CACHE.clear()
+            _RECONCILED_PENDING_CACHE.clear()
+            _MOVEMENT_RESPONSE_CACHE.clear()
+    except Exception as e_ds:
+        print(f"⚠️ On-demand data-store check warning: {e_ds}")
+
     cache_sig = _get_movement_cache_signature(config_dir)
     cache_key = ((mode or "day").lower().strip(), date or "", start_date or "", end_date or "", cache_sig)
-    cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
-    if cached_bytes is not None:
-        return cached_bytes
+    if not force_refresh:
+        cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
+        if cached_bytes is not None:
+            _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+            return cached_bytes
+    else:
+        _MOVEMENT_RESPONSE_CACHE.pop(cache_key, None)
 
     recon_data = load_normalized_godown_recon(config_dir)
     sku_rates = get_cached_sku_rates(config_dir)
@@ -2115,7 +2212,13 @@ def _compute_movement_analytics_sync(
     # 10. Compile raw permit items for ledger
     all_permits_raw = [r for r, _ in completed_in_horizon] + pending_in_horizon
 
+    portal_meta = _get_portal_last_updated_meta(config_dir, fallback_mtime=cache_sig[1])
+
     result_payload = {
+        "last_updated": portal_meta["last_updated"],
+        "last_updated_full": portal_meta["last_updated_full"],
+        "last_updated_ts": portal_meta["last_updated_ts"],
+        "last_updated_iso": portal_meta["last_updated_iso"],
         "horizon": {
             "mode": mode,
             "anchor_date": anchor_dt.strftime("%Y-%m-%d"),
@@ -2175,9 +2278,10 @@ def _compute_movement_analytics_sync(
     }
 
     encoded = json.dumps(result_payload, separators=(",", ":")).encode("utf-8")
-    if len(_MOVEMENT_RESPONSE_CACHE) >= _MOVEMENT_CACHE_MAX:
-        _MOVEMENT_RESPONSE_CACHE.pop(next(iter(_MOVEMENT_RESPONSE_CACHE)))
     _MOVEMENT_RESPONSE_CACHE[cache_key] = encoded
+    _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+    while len(_MOVEMENT_RESPONSE_CACHE) > _MOVEMENT_CACHE_MAX:
+        _MOVEMENT_RESPONSE_CACHE.popitem(last=False)
     return encoded
 
 LATEST_WEBHOOK_DATA = None
@@ -2472,9 +2576,11 @@ async def upload_results(request: Request):
         JOB_MANAGER.mark_completed(success=True)
         JOB_MANAGER.add_log(f"📥 Webhook received & saved {len(reconciled_records)} records for date {date_str} -> {canonical_filename}\n")
         
-        # Invalidate in-memory reconciled pending cache so cross-day fulfilled pending indents immediately disappear
+        # Invalidate in-memory caches and reclaim memory after webhook ingestion
+        _FILE_RECORDS_CACHE.clear()
         _RECONCILED_PENDING_CACHE.clear()
         _MOVEMENT_RESPONSE_CACHE.clear()
+        gc.collect()
 
         return JSONResponse(content={
             "status": "success",
@@ -2760,7 +2866,8 @@ async def start_scraper_endpoint(request: Request):
                     "target_date": date_val,
                     "bond": bond_val,
                     "bond_type": bond_val,
-                    "lookback_days": lookback_val
+                    "lookback_days": lookback_val,
+                    "notify_fly": True
                 }
             }
             res = requests.post(dispatch_url, headers=headers, json=payload, timeout=10)
@@ -2981,22 +3088,6 @@ async def update_truck_status_endpoint(request: Request):
         return JSONResponse(content={"status": "success", "data": res})
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Failed to update truck status: {str(e)}"})
-
-@app.post("/api/trucks/sync-sales-sheet")
-async def sync_sales_sheet_endpoint(request: Request):
-    """
-    Syncs the 'Sales' worksheet in 'Liqour Stock Data' Google Sheet directly from
-    PermTrack's verified historical excise dispatch records.
-    """
-    user = auth.get_current_user(request)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Authentication required"})
-
-    try:
-        res = await run_in_threadpool(sheets_sync.sync_sales_sheet_from_permtrack)
-        return JSONResponse(content=res)
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": f"Failed to sync sales sheet: {str(e)}"})
 
 @app.post("/api/webhook/upload-trucks")
 async def webhook_upload_trucks(request: Request):
