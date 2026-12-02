@@ -27,7 +27,6 @@ def get_now_ist() -> datetime:
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(PROJECT_ROOT, "scripts"))
 
-from pdf_report import generate_report_pdf
 from reconciler import (
     reconcile_permits,
     clean_permit_records,
@@ -43,8 +42,17 @@ from reconciler import (
 )
 import automation_utils
 import auth
-import sheets_sync
 import datastore_sync
+
+# Lazy-loaded heavy modules (pdf_report / ReportLab, sheets_sync / gspread)
+# Keeps cold-start VM boot fast and memory footprint minimal on 512MB instances.
+def _get_sheets_sync():
+    import sheets_sync as _ss
+    return _ss
+
+def _get_generate_report_pdf():
+    from pdf_report import generate_report_pdf as _grp
+    return _grp
 
 app = FastAPI(title="PermTrack - Assam Excise Revenue Tracker")
 
@@ -169,20 +177,61 @@ def sync_bundled_data(force: bool = False) -> dict:
     print(f"✅ Bundled data sync completed. Synced files: {len(synced_files)}")
     return {"status": "success", "synced_files": synced_files, "diagnostics": diagnostics}
 
-@app.on_event("startup")
-async def on_startup():
+@app.get("/healthz")
+async def healthz():
+    """Lightweight liveness probe for Fly.io HTTP health checks (zero I/O)."""
+    return {"status": "ok"}
+
+def _get_bundled_sig(bundled_dir: str) -> str:
+    files = sorted(glob.glob(os.path.join(bundled_dir, "backup_permits_*.json")))
+    total_size = 0
+    for fp in files:
+        try:
+            total_size += os.path.getsize(fp)
+        except Exception:
+            pass
+    return f"{len(files)}:{total_size}"
+
+def _run_background_startup_sync():
+    """Runs bundled sync, GitHub data-store pull, and day-horizon pre-warm without blocking port 8080."""
+    target_dir = automation_utils.get_data_dir()
+    bundled_dir = os.path.join(PROJECT_ROOT, "config")
+    sig_file = os.path.join(target_dir, ".bundled_sync_sig")
     try:
-        sync_bundled_data()
+        current_sig = _get_bundled_sig(bundled_dir)
+        prev_sig = ""
+        if os.path.exists(sig_file):
+            try:
+                with open(sig_file, "r", encoding="utf-8") as sf:
+                    prev_sig = sf.read().strip()
+            except Exception:
+                pass
+        if prev_sig != current_sig:
+            sync_bundled_data()
+            try:
+                os.makedirs(target_dir, exist_ok=True)
+                with open(sig_file, "w", encoding="utf-8") as sf:
+                    sf.write(current_sig)
+            except Exception:
+                pass
+        else:
+            print("⚡ Bundled data already synced for this image; skipping 55-file scan.")
     except Exception as e:
-        print(f"⚠️ Startup sync failed: {e}")
+        print(f"⚠️ Startup bundled sync failed: {e}")
+
     try:
-        res = datastore_sync.sync_from_github_datastore(automation_utils.get_data_dir(), force=True)
+        res = datastore_sync.sync_from_github_datastore(target_dir, force=True)
         if res.get("updated_files"):
             _FILE_RECORDS_CACHE.clear()
             _RECONCILED_PENDING_CACHE.clear()
             _MOVEMENT_RESPONSE_CACHE.clear()
     except Exception as e_ds:
         print(f"⚠️ Startup GitHub data-store sync warning: {e_ds}")
+
+@app.on_event("startup")
+async def on_startup():
+    # Launch sync in background thread so uvicorn binds port 8080 immediately (~1.5s vs 8.5s)
+    asyncio.create_task(run_in_threadpool(_run_background_startup_sync))
 
 # -------------------------------------------------------------
 # Authentication & Access Control Endpoints
@@ -454,7 +503,7 @@ async def download_pdf_report(request: Request, filename: str = None):
         with open(latest_backup, "r") as f:
             data = json.load(f)
             
-        pdf_bytes = generate_report_pdf(data)
+        pdf_bytes = _get_generate_report_pdf()(data)
         
         target_date = "report"
         for item in data:
@@ -3043,7 +3092,7 @@ async def get_truck_endorsements_endpoint(request: Request):
 
     force = request.query_params.get("force", "").lower() in ["true", "1", "yes"]
     try:
-        data = await run_in_threadpool(sheets_sync.fetch_truck_endorsements, force=force)
+        data = await run_in_threadpool(_get_sheets_sync().fetch_truck_endorsements, force=force)
         return JSONResponse(content=data)
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Failed to fetch truck endorsements: {str(e)}"})
@@ -3074,7 +3123,7 @@ async def update_truck_status_endpoint(request: Request):
             return JSONResponse(status_code=400, content={"error": "truck_number and new_status are required"})
 
         res = await run_in_threadpool(
-            sheets_sync.update_truck_status,
+            _get_sheets_sync().update_truck_status,
             sheet_name=sheet_name,
             truck_number=truck_number,
             endorsement_date=endorsement_date,
@@ -3111,7 +3160,7 @@ async def webhook_upload_trucks(request: Request):
         if secret != expected_secret:
             return JSONResponse(status_code=403, content={"error": "Invalid webhook secret authorization"})
 
-        res = await run_in_threadpool(sheets_sync.fetch_truck_endorsements, force=True)
+        res = await run_in_threadpool(_get_sheets_sync().fetch_truck_endorsements, force=True)
         return JSONResponse(content={
             "status": "success",
             "message": "Truck endorsements cache refreshed",

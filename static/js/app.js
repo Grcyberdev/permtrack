@@ -422,6 +422,11 @@
     const controller = new AbortController();
     activeHorizonAbortController = controller;
     const reqId = ++horizonRequestSeq;
+    let didTimeout = false;
+    const fetchTimeoutId = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, 25000);
 
     const ind = document.getElementById('sync-status-indicator');
     const bar = document.getElementById('top-loading-bar');
@@ -477,10 +482,14 @@
         AppUtils.showToast(`Portal refreshed${updatedSuffix}`, 'success');
       }
     } catch (e) {
-      if (e && e.name === 'AbortError') return;
+      if (e && e.name === 'AbortError' && !didTimeout) return;
       if (reqId !== horizonRequestSeq) return;
+      const errMsg = didTimeout ? 'Request timed out (server waking up — please retry)' : (e.message || 'Server unreachable');
       console.error('Failed to refresh horizon:', e);
       if (ind) ind.innerText = 'Offline';
+      if (showLoadingToast || forceRefresh) {
+        AppUtils.showToast(`Refresh failed: ${errMsg}`, 'danger');
+      }
 
       if (!AppState.movementData) {
         const ws = AppState.activeWorkspace || 'pulse';
@@ -491,9 +500,9 @@
               <div style="font-size:2.5rem;margin-bottom:0.75rem;">📡</div>
               <div style="font-weight:700;font-size:1.1rem;color:var(--text-primary);margin-bottom:0.5rem;">Connection to Excise Terminal Interrupted</div>
               <div style="font-size:0.85rem;line-height:1.5;margin-bottom:1.5rem;">
-                ${AppUtils.escapeHtml(e.message || 'The server may be starting or temporarily unreachable.')}
+                ${AppUtils.escapeHtml(errMsg)}
               </div>
-              <button class="action-btn" onclick="window.refreshCurrentHorizon(true)" style="margin:0 auto;padding:8px 20px;font-weight:600;background:var(--accent-amber);color:#090B10;border:none;cursor:pointer;">
+              <button class="action-btn" onclick="window.refreshCurrentHorizon(true, true)" style="margin:0 auto;padding:8px 20px;font-weight:600;background:var(--accent-amber);color:#090B10;border:none;cursor:pointer;">
                 🔄 Reconnect & Refresh
               </button>
             </div>
@@ -501,6 +510,7 @@
         }
       }
     } finally {
+      clearTimeout(fetchTimeoutId);
       if (reqId === horizonRequestSeq) {
         if (activeHorizonAbortController === controller) {
           activeHorizonAbortController = null;

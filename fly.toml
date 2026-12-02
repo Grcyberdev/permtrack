@@ -21,9 +21,16 @@ primary_region = "sin"
   min_machines_running = 0
 
   [http_service.concurrency]
-    type = "connections"
-    hard_limit = 25
-    soft_limit = 20
+    type = "requests"
+    hard_limit = 100
+    soft_limit = 50
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/healthz"
 
 [[vm]]
   size = "shared-cpu-1x"

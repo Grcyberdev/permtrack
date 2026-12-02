@@ -248,9 +248,15 @@ def sync_from_github_datastore(
             if not needs_download:
                 continue
 
-            file_url = f"https://api.github.com/repos/{repo}/contents/{fname}?ref={branch}"
+            # Use raw.githubusercontent.com (supports files >1MB; /contents API fails with 403 >1MB)
+            raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/{fname}"
+            raw_headers = {"Authorization": f"Bearer {token}"}
             try:
-                f_resp = requests.get(file_url, headers=base_headers, timeout=max(timeout, 25))
+                f_resp = requests.get(raw_url, headers=raw_headers, timeout=max(timeout, 25))
+                if f_resp.status_code != 200:
+                    # Fallback to GitHub Contents API for files <= 1MB
+                    file_url = f"https://api.github.com/repos/{repo}/contents/{fname}?ref={branch}"
+                    f_resp = requests.get(file_url, headers=base_headers, timeout=max(timeout, 25))
                 if f_resp.status_code != 200:
                     print(f"⚠️ Datastore download failed for {fname}: HTTP {f_resp.status_code}")
                     continue
