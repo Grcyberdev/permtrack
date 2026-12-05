@@ -1,0 +1,194 @@
+{
+  "file_count": 37,
+  "files": {
+    "backup_permits_20261101_000000.json": {
+      "mtime": 1796503019.417,
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "size": 2
+    },
+    "backup_permits_20261102_000000.json": {
+      "mtime": 1796503019.417,
+      "sha256": "b80d8e4f8239b38fce854e7a1a395ede580a5515f80d79d60304877f8a3dd139",
+      "size": 1804443
+    },
+    "backup_permits_20261103_000000.json": {
+      "mtime": 1796503019.417,
+      "sha256": "e180fc9e3194d740dbc462b10494e3c105d4dc5aea2441aa571281cd0ae3fa1b",
+      "size": 1944361
+    },
+    "backup_permits_20261104_000000.json": {
+      "mtime": 1796503019.418,
+      "sha256": "194d3ae69709f9ad3eb097b2f769583bc29a7a44f075973e347579129fd7b276",
+      "size": 1043200
+    },
+    "backup_permits_20261105_000000.json": {
+      "mtime": 1796503019.418,
+      "sha256": "70af5a31ee2491e84c73044c497880cf33dc514dfe9f76f9ea4305ed0a897819",
+      "size": 1266171
+    },
+    "backup_permits_20261106_000000.json": {
+      "mtime": 1796503019.418,
+      "sha256": "edbe09ffabd434915c3647ad612f96aa35e40abb0b648afae78f21f19434663b",
+      "size": 1837229
+    },
+    "backup_permits_20261107_000000.json": {
+      "mtime": 1796503019.419,
+      "sha256": "ec2ac821b1dce28088867762addee4e8b403854a35415c0627d25c5e100e8726",
+      "size": 1712827
+    },
+    "backup_permits_20261108_000000.json": {
+      "mtime": 1796503019.419,
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "size": 2
+    },
+    "backup_permits_20261109_000000.json": {
+      "mtime": 1796503019.419,
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "size": 2
+    },
+    "backup_permits_20261110_000000.json": {
+      "mtime": 1796503019.419,
+      "sha256": "3edcc902ddab6c1593c08837410953e89a8209049c4735be4818851cf3ef1111",
+      "size": 2106831
+    },
+    "backup_permits_20261111_000000.json": {
+      "mtime": 1796503019.42,
+      "sha256": "f56fd3b1050b486f18741aa246ce027e6bd19d4ef4197966fe46775a38b193de",
+      "size": 1138137
+    },
+    "backup_permits_20261112_000000.json": {
+      "mtime": 1796503019.42,
+      "sha256": "2be02ecc191a819594dc8b07e450656cd1e0446da9a250ad34a829c8c2ce08a0",
+      "size": 1262692
+    },
+    "backup_permits_20261113_000000.json": {
+      "mtime": 1796503019.42,
+      "sha256": "86d7977ea083bfa02f7c4d7ac0c81a46e80d2a720f3de4cbd05bbd1ffceffc81",
+      "size": 1525423
+    },
+    "backup_permits_20261114_000000.json": {
+      "mtime": 1796503019.421,
+      "sha256": "f46b7888ea6d44005924f2b4c51b3209597c33fbbe55b48052f5ee1a2a5f4249",
+      "size": 1082225
+    },
+    "backup_permits_20261115_000000.json": {
+      "mtime": 1796503019.421,
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "size": 2
+    },
+    "backup_permits_20261116_000000.json": {
+      "mtime": 1796503019.421,
+      "sha256": "02faabeebc7f530c9476d5d348f686a8cf6bb593698bc0e4442db9988eb5061e",
+      "size": 1863721
+    },
+    "backup_permits_20261117_000000.json": {
+      "mtime": 1796503019.422,
+      "sha256": "39d9fef190f521313ccdc90c75a750de7e2cc69b5b0e407ba6f9a49e6664747f",
+      "size": 1136179
+    },
+    "backup_permits_20261118_000000.json": {
+      "mtime": 1796503019.422,
+      "sha256": "9dc21d53f9422456055570b2c0f62b723bba92f5104b6fd4c5ef80fc241dd053",
+      "size": 926725
+    },
+    "backup_permits_20261119_000000.json": {
+      "mtime": 1796503019.422,
+      "sha256": "5f7ebe7c7ee994f30538e5c97e36eff71afe1356d02c1460453516ce6f90c9b9",
+      "size": 987580
+    },
+    "backup_permits_20261120_000000.json": {
+      "mtime": 1796503019.422,
+      "sha256": "185d6ba36e9bfad8cf5acaface9ac3f96dd76dccef214244608db6590e1d9c1c",
+      "size": 983529
+    },
+    "backup_permits_20261121_000000.json": {
+      "mtime": 1796503019.423,
+      "sha256": "a680d1522b9b992a4155ab5172f0c7796b343b88fc7f0cc94046a38e21c076cf",
+      "size": 1301865
+    },
+    "backup_permits_20261122_000000.json": {
+      "mtime": 1796503019.423,
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "size": 2
+    },
+    "backup_permits_20261123_000000.json": {
+      "mtime": 1796503019.423,
+      "sha256": "413b83b18ffedb8c72eb1294a232512b1aa79729922f1f8074849fe552844cb9",
+      "size": 1827750
+    },
+    "backup_permits_20261124_000000.json": {
+      "mtime": 1796503019.424,
+      "sha256": "8bdcf83e6fb726f24c30c7a6c25df8ed39d27b911bbfff833e731e26e92f8b35",
+      "size": 1166877
+    },
+    "backup_permits_20261125_000000.json": {
+      "mtime": 1796503019.424,
+      "sha256": "81b11e052aba07aac42ba7d0fd682f01ca32b6c54156c70125df95b691f9de63",
+      "size": 1065836
+    },
+    "backup_permits_20261126_000000.json": {
+      "mtime": 1796503019.424,
+      "sha256": "4166d9213becbd2348615f7ddcb4d28217e6634d83e599f0bcbd26040826e600",
+      "size": 51203
+    },
+    "backup_permits_20261127_000000.json": {
+      "mtime": 1796503019.424,
+      "sha256": "5f14bf85e12be4709c17dd02cae06ead67ecf62ba411c97e8ce27270283f9097",
+      "size": 2102522
+    },
+    "backup_permits_20261128_000000.json": {
+      "mtime": 1796503019.425,
+      "sha256": "c28bc3f06cdc3bcbd62ba8645b40568107064375189464405771dc09e803cc7e",
+      "size": 1146430
+    },
+    "backup_permits_20261129_000000.json": {
+      "mtime": 1796503019.425,
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "size": 2
+    },
+    "backup_permits_20261130_000000.json": {
+      "mtime": 1796503019.425,
+      "sha256": "f39fd97eb4be897e5161382449186b9086252f920a2e1ee6744e930f28827159",
+      "size": 1553779
+    },
+    "backup_permits_20261201_000000.json": {
+      "mtime": 1796503019.425,
+      "sha256": "f42188979fd5a4cec01a17bcef0710e1a1e91ffb7bfda0b89ac281c5bec1156f",
+      "size": 1438338
+    },
+    "backup_permits_20261202_000000.json": {
+      "mtime": 1796503019.426,
+      "sha256": "bfbf5af9bc6dc4163accdb25de4837e4b39bef4d901aec93a01b01728195e63b",
+      "size": 1171896
+    },
+    "backup_permits_20261203_000000.json": {
+      "mtime": 1796503019.426,
+      "sha256": "16a88c81c56efee092109c1a204e293e388a48e7a238e08c752c96b15bcb0fea",
+      "size": 1125610
+    },
+    "backup_permits_20261204_000000.json": {
+      "mtime": 1796503019.426,
+      "sha256": "084a489c2c39eb2b72734563ff479138cc898c181a7f75c42e7782f9fdea06fa",
+      "size": 1564253
+    },
+    "backup_permits_20261205_000000.json": {
+      "mtime": 1796503019.427,
+      "sha256": "4512b4aae09b57caae6ce72e7d91aac575f34078c8d808dccbc245653738159f",
+      "size": 2037513
+    },
+    "backup_permits_20261206_000000.json": {
+      "mtime": 1796503019.427,
+      "sha256": "3965355c292652d56173bb7baf2f86b775973e2c151f0f3930d7dd2f4ea25165",
+      "size": 227431
+    },
+    "backup_permits_latest.json": {
+      "mtime": 1796503019.427,
+      "sha256": "b491542d8af745bee18469efa585b50385eba186c46c8c21503ccc3c6bbb2b51",
+      "size": 639677
+    }
+  },
+  "schema_version": 1,
+  "updated_at_display": "06 Dec, 02:06 AM",
+  "updated_at_iso": "2026-12-06T02:06:59+05:30",
+  "updated_at_ts": 1796503019.427
+}
