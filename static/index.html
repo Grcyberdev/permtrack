@@ -7,9 +7,9 @@
   <meta name="description" content="High-precision liquor bond dispatch, indents, revenue, and product movement tracker for Borgohain Enterprises Private Limited.">
   
   <!-- PWA & Mobile Web App Meta -->
-  <meta name="theme-color" content="#090B10">
+  <meta name="theme-color" content="#11151F">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <link rel="manifest" href="/static/manifest.json">
 
   <!-- Typography & Fonts -->
@@ -18,7 +18,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261202_02">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261214_02">
 </head>
 <body>
   <div id="top-loading-bar" class="top-loading-bar" aria-hidden="true"></div>
@@ -73,6 +73,10 @@
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
         </div>
+
+        <button type="button" id="jump-today-btn" class="jump-today-pill" style="display:none;" onclick="jumpToToday()" title="Return to Today's Live View">
+          Today
+        </button>
       </div>
 
       <!-- Single Export Dropdown Button -->
@@ -122,10 +126,10 @@
       <div class="category-filter-left">
         <span class="cat-filter-label">Filter:</span>
         <div class="category-chips">
-          <button class="chip-btn active" data-cat="ALL" onclick="setCategoryFilter('ALL')">All Categories</button>
-          <button class="chip-btn" data-cat="BEER" onclick="setCategoryFilter('BEER')"><span class="cat-dot dot-beer"></span>Beer</button>
-          <button class="chip-btn" data-cat="IMFL" onclick="setCategoryFilter('IMFL')"><span class="cat-dot dot-imfl"></span>IMFL Spirits</button>
-          <button class="chip-btn" data-cat="CS" onclick="setCategoryFilter('CS')"><span class="cat-dot dot-cs"></span>Country Spirit</button>
+          <button type="button" class="chip-btn active" data-cat="ALL" onclick="setCategoryFilter('ALL')"><span class="chip-full">All Categories</span><span class="chip-short">All</span></button>
+          <button type="button" class="chip-btn" data-cat="BEER" onclick="setCategoryFilter('BEER')"><span class="cat-dot dot-beer"></span>Beer</button>
+          <button type="button" class="chip-btn" data-cat="IMFL" onclick="setCategoryFilter('IMFL')"><span class="cat-dot dot-imfl"></span><span class="chip-full">IMFL Spirits</span><span class="chip-short">IMFL</span></button>
+          <button type="button" class="chip-btn" data-cat="CS" onclick="setCategoryFilter('CS')"><span class="cat-dot dot-cs"></span><span class="chip-full">Country Spirit</span><span class="chip-short">CS</span></button>
         </div>
       </div>
 
@@ -305,7 +309,7 @@
     <div class="modal-dialog-surface" style="max-width:440px;width:95%;">
       <div class="modal-dialog-header">
         <div style="display:flex;align-items:center;gap:8px;">
-          <span style="font-size:1.1rem;">⌨️</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" stroke-width="2" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h.001M12 12h.001M16 12h.001M7 16h10"/></svg>
           <span class="modal-dialog-title">Keyboard Shortcuts</span>
         </div>
         <button class="drawer-close-btn" onclick="closeShortcutsModal()" aria-label="Close Shortcuts">✕</button>
@@ -347,7 +351,7 @@
   </div>
 
   <!-- Godown Audit Note Modal -->
-  <div id="godown-note-modal" class="modal-dialog-backdrop">
+  <div id="godown-note-modal" class="modal-dialog-backdrop" onclick="if(event.target===this)WorkspaceGodown.closeNoteModal()">
     <div class="modal-dialog-surface" style="max-width:440px;width:95%;">
       <div class="modal-dialog-header">
         <div>
@@ -368,7 +372,7 @@
   </div>
 
   <!-- Truck Incident / Delay Modal -->
-  <div id="truck-incident-modal" class="modal-dialog-backdrop">
+  <div id="truck-incident-modal" class="modal-dialog-backdrop" onclick="if(event.target===this)WorkspaceTrucks.closeIncidentModal()">
     <div class="modal-dialog-surface" style="max-width:480px;width:95%;">
       <div class="modal-dialog-header">
         <div>
@@ -401,8 +405,8 @@
   </div>
 
   <!-- Authentication Modal Overlay -->
-  <div id="auth-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);backdrop-filter:blur(8px);z-index:200;align-items:center;justify-content:center;">
-    <div class="modal-dialog-surface" style="max-width:380px;">
+  <div id="auth-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);backdrop-filter:blur(8px);z-index:200;align-items:center;justify-content:center;padding:1rem;">
+    <div class="modal-dialog-surface" style="max-width:380px;width:100%;">
       <div style="text-align:center;padding:2rem 2rem 1.5rem 2rem;">
         <div style="width:44px;height:44px;background:var(--accent-amber-gradient);border-radius:var(--radius-lg);margin:0 auto 0.75rem auto;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.3rem;color:#090B10;">
           BE
@@ -428,22 +432,27 @@
     </div>
   </div>
 
+  <!-- Back to Top Floating Button -->
+  <button type="button" id="scroll-top-btn" class="scroll-top-btn" onclick="window.scrollTo({top:0,behavior:'smooth'})" aria-label="Scroll to top" title="Back to top">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+  </button>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container"></div>
 
   <!-- Modular Frontend Architecture Scripts -->
-  <script src="/static/js/state.js?v=20261128_01"></script>
-  <script src="/static/js/utils.js?v=20261128_01"></script>
-  <script src="/static/js/api.js?v=20261202_02"></script>
-  <script src="/static/js/components.js?v=20261128_01"></script>
-  <script src="/static/js/workspace-pulse.js?v=20261202_02"></script>
-  <script src="/static/js/workspace-products.js?v=20261128_01"></script>
-  <script src="/static/js/workspace-indents.js?v=20261128_01"></script>
-  <script src="/static/js/workspace-parties.js?v=20261128_01"></script>
-  <script src="/static/js/workspace-godown.js?v=20261128_01"></script>
-  <script src="/static/js/workspace-trucks.js?v=20261128_01"></script>
-  <script src="/static/js/exports.js?v=20261128_01"></script>
-  <script src="/static/js/app.js?v=20261202_02"></script>
+  <script src="/static/js/state.js?v=20261214_02"></script>
+  <script src="/static/js/utils.js?v=20261214_02"></script>
+  <script src="/static/js/api.js?v=20261214_02"></script>
+  <script src="/static/js/components.js?v=20261214_02"></script>
+  <script src="/static/js/workspace-pulse.js?v=20261214_02"></script>
+  <script src="/static/js/workspace-products.js?v=20261214_02"></script>
+  <script src="/static/js/workspace-indents.js?v=20261214_02"></script>
+  <script src="/static/js/workspace-parties.js?v=20261214_02"></script>
+  <script src="/static/js/workspace-godown.js?v=20261214_02"></script>
+  <script src="/static/js/workspace-trucks.js?v=20261214_02"></script>
+  <script src="/static/js/exports.js?v=20261214_02"></script>
+  <script src="/static/js/app.js?v=20261214_02"></script>
 
 </body>
 </html>

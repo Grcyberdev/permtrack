@@ -78,7 +78,9 @@ const WorkspaceParties = {
 
     const data = AppState.movementData;
     if (!data) {
-      container.innerHTML = `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Retailers...</div>`;
+      container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+        ? AppComponents.renderSkeleton('table')
+        : `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Retailers...</div>`;
       return;
     }
 
@@ -129,6 +131,10 @@ const WorkspaceParties = {
     const totalCases = parties.reduce((acc, p) => acc + (p.filteredVolume || 0), 0);
     const totalMRP = parties.reduce((acc, p) => acc + (p.mrp || 0), 0);
     const totalPending = parties.reduce((acc, p) => acc + (p.pending_cases || 0), 0);
+    const sampleMonthShort = (parties[0] && parties[0].monthly_orders_short) || 'Mo';
+    const sampleMonthLabel = (parties[0] && parties[0].monthly_orders_label) || 'This Month';
+    const totalMonthlyOrders = parties.reduce((acc, p) => acc + Number((p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : (p.indent_count || 0)), 0);
+    const totalAllOrders = parties.reduce((acc, p) => acc + Number((p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : (p.indent_count || 0)), 0);
 
     if (statsBadge) {
       if (catFilter !== 'ALL') {
@@ -141,13 +147,14 @@ const WorkspaceParties = {
     // Responsive Mobile Cards View (< 768px)
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${parties.length === 0 ? `
-          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No retailers found matching search</div>
-        ` : parties.map(p => {
+        ${parties.length === 0 ? AppComponents.renderEmptyState('No retailers match your search', 'Try clearing your search query or switching category.', Boolean(AppState.partySearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))) : parties.map(p => {
           const tot = (p.dispatched_cases || 0) || 1;
           const beerPct = Math.round(((p.beer_cases || 0) / tot) * 100);
           const imflPct = Math.round(((p.imfl_cases || 0) / tot) * 100);
           const csPct = Math.round(((p.cs_cases || 0) / tot) * 100);
+          const mOrders = (p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : (p.indent_count || 0);
+          const mShort = p.monthly_orders_short || sampleMonthShort;
+          const tOrders = (p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : mOrders;
 
           return `
             <div class="mobile-entity-card" data-action="inspect-party" data-name="${AppUtils.escapeHtml(p.name)}" style="cursor:pointer;">
@@ -156,7 +163,7 @@ const WorkspaceParties = {
                   <div class="mobile-card-title">${AppUtils.escapeHtml(p.name)}</div>
                   <div class="mobile-card-meta">
                     <span class="pack-pill">${AppUtils.escapeHtml(p.district || 'Assam')}</span>
-                    <span class="mobile-card-share">${p.indent_count} indents</span>
+                    <span class="mobile-card-share num-tabular">${mOrders} in ${mShort} • ${tOrders} total</span>
                   </div>
                 </div>
                 <div class="mobile-card-stat">
@@ -220,6 +227,9 @@ const WorkspaceParties = {
                 <th class="th-sortable" style="text-align:right;" data-action="sort" data-col="dispatched_cases">
                   ${volumeHeaderLabel} ${this.renderSortIndicator('dispatched_cases')}
                 </th>
+                <th class="th-sortable" style="text-align:right;" data-action="sort" data-col="monthly_orders" title="Unique orders placed in ${sampleMonthLabel} (with all-time total below)">
+                  Orders (${sampleMonthShort}) ${this.renderSortIndicator('monthly_orders')}
+                </th>
                 <th style="text-align:center;width:140px;">Category Mix</th>
                 <th class="th-sortable" style="text-align:right;" data-action="sort" data-col="pending_cases">
                   Pending in Bond ${this.renderSortIndicator('pending_cases')}
@@ -235,12 +245,15 @@ const WorkspaceParties = {
             </thead>
             <tbody>
               ${parties.length === 0 ? `
-                <tr><td colspan="9" style="text-align:center;padding:3.5rem;color:var(--text-muted);">No retailers found matching search</td></tr>
+                <tr><td colspan="10" style="padding:0;">${AppComponents.renderEmptyState('No retailers match your search', 'Try clearing your search query or switching category.', Boolean(AppState.partySearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL')))}</td></tr>
               ` : parties.map((p, idx) => {
                 const tot = (p.dispatched_cases || 0) || 1;
                 const beerPct = Math.round(((p.beer_cases || 0) / tot) * 100);
                 const imflPct = Math.round(((p.imfl_cases || 0) / tot) * 100);
                 const csPct = Math.round(((p.cs_cases || 0) / tot) * 100);
+                const mOrders = (p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : (p.indent_count || 0);
+                const tOrders = (p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : mOrders;
+                const mLbl = p.monthly_orders_label || sampleMonthLabel;
 
                 const topBrandsList = (p.brands_bought || []).slice(0, 2).map(b =>
                   `<span class="pack-pill" title="${AppUtils.escapeHtml(b.name)}: ${AppUtils.formatNumber(b.cases)} cs">${AppUtils.escapeHtml(b.name)} (${AppUtils.formatNumber(b.cases, 0)}cs)</span>`
@@ -264,6 +277,10 @@ const WorkspaceParties = {
                     <td><span class="pack-pill">${AppUtils.escapeHtml(p.district || 'Assam')}</span></td>
                     <td class="cell-num" style="text-align:right;font-weight:700;">
                       ${AppUtils.formatNumber(p.filteredVolume)}
+                    </td>
+                    <td class="cell-num party-orders-cell" style="text-align:right;" title="${mOrders} orders in ${mLbl} • ${tOrders} total all-time orders${p.total_orders_since ? ` (since ${p.total_orders_since})` : ''}">
+                      <div class="party-orders-main">${AppUtils.formatInteger(mOrders)}</div>
+                      <div class="party-orders-sub">${AppUtils.formatInteger(tOrders)} total</div>
                     </td>
                     <td>
                       <div class="proportional-bar-container" style="height:5px;" title="Beer: ${AppUtils.formatNumber(p.beer_cases, 0)} cs (${beerPct}%) | IMFL: ${AppUtils.formatNumber(p.imfl_cases, 0)} cs (${imflPct}%) | CS: ${AppUtils.formatNumber(p.cs_cases, 0)} cs (${csPct}%)">
@@ -299,6 +316,10 @@ const WorkspaceParties = {
                   Totals (${parties.length} Retailers${catFilter !== 'ALL' ? ' • ' + catFilter : ''}):
                 </td>
                 <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(totalCases)}</td>
+                <td class="cell-num party-orders-cell" style="text-align:right;">
+                  <div class="party-orders-main">${AppUtils.formatInteger(totalMonthlyOrders)}</div>
+                  <div class="party-orders-sub">${AppUtils.formatInteger(totalAllOrders)} total</div>
+                </td>
                 <td></td>
                 <td class="cell-num" style="text-align:right;color:var(--status-warning);">${AppUtils.formatNumber(totalPending)}</td>
                 <td class="cell-num" style="text-align:right;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(totalMRP)}</td>

@@ -470,12 +470,23 @@ def normalize_pack_size(pack_size: Any, size_val: Any = None) -> str:
       '180', '180 ML', '180/48' -> '180/48'
       '650', '650 ML', '650/12' -> '650/12'
       '500', '500 ML', '500/24' -> '500/24'
+      '600', '600/12', '600/20' -> '600/20' (Assam Country Spirit 12.0 BL)
+      '300', '300/24', '300/40' -> '300/40' (Assam Country Spirit 12.0 BL)
     Preserves explicit non-standard packaging like '700/6', '250/36', '300/40', '600/20'.
     """
+    import re
     p_str = str(pack_size or size_val or "").strip()
     if "/" in p_str:
+        parts = p_str.split("/", 1)
+        m_v = re.findall(r'\d+', parts[0])
+        m_d = re.findall(r'\d+', parts[1])
+        if m_v and m_d:
+            vol, denom = int(m_v[0]), int(m_d[0])
+            if vol == 600 and denom == 12:
+                return "600/20"
+            if vol == 300 and denom == 24:
+                return "300/40"
         return p_str
-    import re
     try:
         from automation_utils import get_bottles_per_case
     except ImportError:
@@ -483,7 +494,11 @@ def normalize_pack_size(pack_size: Any, size_val: Any = None) -> str:
             from scripts.automation_utils import get_bottles_per_case
         except ImportError:
             def get_bottles_per_case(sz, ps=None, *args, **kwargs):
-                return 24 if sz == 375 else (12 if sz >= 600 else (48 if sz == 180 else 12))
+                if sz == 600:
+                    return 20
+                if sz == 300:
+                    return 40
+                return 24 if sz == 375 else (12 if sz > 600 else (48 if sz == 180 else (24 if sz >= 200 else 96)))
     m = re.findall(r'\d+', p_str)
     if m:
         vol = int(m[0])

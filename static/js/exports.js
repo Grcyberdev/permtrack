@@ -203,9 +203,12 @@ const AppExports = {
         .filter(p => (p[volProp] > 0) || (p.pending_cases > 0))
         .sort((a, b) => (b[volProp] || 0) - (a[volProp] || 0));
     }
+    const partyMonthLbl = (partiesList[0] && partiesList[0].monthly_orders_label) || 'This Month';
     const partyHeaders = [
       "Rank", "Licensee / Retail Shop Name", "District", "Dispatched Cases", "Pending Cases in Bond",
-      "Beer Cases", "IMFL Cases", "CS Cases", "Total Turnover MRP (INR)", "Indents Count", "Cadence", "Last Order Date"
+      "Beer Cases", "IMFL Cases", "CS Cases", "Total Turnover MRP (INR)",
+      `Orders (${partyMonthLbl})`, "Total Orders (All-Time)", "Orders (Selected Period)",
+      "Cadence", "Last Order Date"
     ];
     const partyRows = partiesList.map((p, i) => [
       i + 1,
@@ -217,6 +220,8 @@ const AppExports = {
       p.imfl_cases,
       p.cs_cases,
       p.mrp,
+      (p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : p.indent_count,
+      (p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : p.indent_count,
       p.indent_count,
       p.cadence_status,
       p.last_order_date

@@ -295,16 +295,41 @@ async def auth_logout():
     response.delete_cookie("permtrack_session")
     return response
 
-# Serve static frontend files
+# Serve static frontend files with aggressive immutable caching for versioned (?v=...) assets
 STATIC_DIR = os.path.join(PROJECT_ROOT, "static")
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+class CachedStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            qs = scope.get("query_string", b"")
+            if b"v=" in qs:
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                response.headers["Cache-Control"] = "public, max-age=3600"
+        return response
+
+app.mount("/static", CachedStaticFiles(directory=STATIC_DIR), name="static")
+
+_INDEX_HTML_CACHE = {"mtime": 0.0, "content": None}
 
 @app.get("/", response_class=HTMLResponse)
 async def read_root():
     index_path = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_path):
-        with open(index_path, "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read(), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+        try:
+            mtime = os.path.getmtime(index_path)
+            if _INDEX_HTML_CACHE["content"] is None or _INDEX_HTML_CACHE["mtime"] != mtime:
+                with open(index_path, "r", encoding="utf-8") as f:
+                    _INDEX_HTML_CACHE["content"] = f.read()
+                    _INDEX_HTML_CACHE["mtime"] = mtime
+            return HTMLResponse(
+                content=_INDEX_HTML_CACHE["content"],
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+            )
+        except Exception:
+            with open(index_path, "r", encoding="utf-8") as f:
+                return HTMLResponse(content=f.read(), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
     return HTMLResponse(content="<h1>Permit Tracker Dashboard</h1><p>Static index.html not found.</p>", status_code=404)
 
 def get_sorted_backup_files(config_dir):
@@ -1695,12 +1720,29 @@ def _compute_movement_analytics_sync(
     anchor_key = anchor_dt.strftime("%Y%m%d")
     c30_start_key = (h_end_dt - timedelta(days=29)).strftime("%Y%m%d")
     c14_start_key = (h_end_dt - timedelta(days=13)).strftime("%Y%m%d")
+    latest_avail_dt = parse_flexible_date(latest_avail_key) if latest_avail_key else None
+    rolling_end_dt = min(h_end_dt, latest_avail_dt) if latest_avail_dt else h_end_dt
+    rolling_start_key = (rolling_end_dt - timedelta(days=35)).strftime("%Y%m%d")
+    rolling_end_key = rolling_end_dt.strftime("%Y%m%d")
+    monthly_ref_dt = h_end_dt if mode == "range" else anchor_dt
+    monthly_ym = monthly_ref_dt.strftime("%Y%m")
+    monthly_orders_label = monthly_ref_dt.strftime("%b %Y")
+    monthly_orders_short = monthly_ref_dt.strftime("%b")
+    try:
+        total_orders_since = datetime.strptime(sorted_available_dates[0], "%Y%m%d").strftime("%b %Y")
+    except Exception:
+        total_orders_since = ""
 
     # 3. Deduplicate completed dispatches across all backups
     completed_in_horizon: List[Tuple[Dict[str, Any], str]] = []
     completed_in_prev: List[Tuple[Dict[str, Any], str]] = []
     completed_in_mtd: List[Tuple[Dict[str, Any], str]] = []
     party_cadence_map: Dict[str, Dict[str, Any]] = {}
+    party_month_order_ids: Dict[str, set] = {}
+    party_month_dispatched_ids: Dict[str, set] = {}
+    party_total_order_ids: Dict[str, set] = {}
+    rolling_brand_by_day: Dict[str, Dict[str, float]] = {}
+    rolling_cat_by_day: Dict[str, Dict[str, float]] = {}
     unique_completed_pkeys = set()
 
     for f_date_key, finfo in by_date.items():
@@ -1728,13 +1770,37 @@ def _compute_movement_analytics_sync(
             if month_start_key <= eff_k <= anchor_key:
                 completed_in_mtd.append((rec, eff_k))
 
+            pt_name_all = rec.get("Retailer Name") or rec.get("Licensee Name") or "Unknown Licensee"
+            pt_pid_all = str(rec.get("Permit Number") or rec.get("Transit Pass") or rec.get("Indent Number") or "").strip()
+            if pt_pid_all:
+                party_total_order_ids.setdefault(pt_name_all, set()).add(pt_pid_all)
+                if eff_k[:6] == monthly_ym:
+                    party_month_order_ids.setdefault(pt_name_all, set()).add(pt_pid_all)
+                    party_month_dispatched_ids.setdefault(pt_name_all, set()).add(pt_pid_all)
+
             if c30_start_key <= eff_k <= end_key:
-                pt_name = rec.get("Retailer Name") or rec.get("Licensee Name") or "Unknown Licensee"
+                pt_name = pt_name_all
                 if pt_name not in party_cadence_map:
                     party_cadence_map[pt_name] = {"days": set(), "last_order": ""}
                 party_cadence_map[pt_name]["days"].add(eff_k)
                 if eff_k > party_cadence_map[pt_name]["last_order"]:
                     party_cadence_map[pt_name]["last_order"] = eff_k
+
+            # Accumulate per-day brand & category volume across rolling 35-day window (up to rolling_end_key)
+            # so partial months (e.g. 2nd of the month) still get a true 10-operating-day moving average
+            if rolling_start_key <= eff_k <= rolling_end_key:
+                rc_cases = float(rec.get("Cases") or 0)
+                rc_btls = int(rec.get("Bottles") or 0)
+                rc_pack = str(rec.get("Pack Size") or rec.get("Size") or "Unknown")
+                rc_bpc = automation_utils.get_bottles_per_case(rec.get("Size"), pack_size=rc_pack)
+                rc_eq = rc_cases + ((rc_btls / rc_bpc) if rc_bpc > 0 else 0.0)
+                if rc_eq > 0:
+                    rb_name = str(rec.get("Product Name") or "Unknown Product").strip()
+                    rc_cat = get_product_category(rec)
+                    day_bmap = rolling_brand_by_day.setdefault(eff_k, {})
+                    day_bmap[rb_name] = day_bmap.get(rb_name, 0.0) + rc_eq
+                    day_cmap = rolling_cat_by_day.setdefault(eff_k, {})
+                    day_cmap[rc_cat] = day_cmap.get(rc_cat, 0.0) + rc_eq
 
     # Calculate Month-to-Date (MTD) totals
     mtd_tot_cases = 0.0
@@ -1924,7 +1990,7 @@ def _compute_movement_analytics_sync(
         # Pack breakdown under brand
         s_clean = normalize_pack_size(pack_size, rec.get("Size"))
         if s_clean not in bm["pack_breakdown"]:
-            bm["pack_breakdown"][s_clean] = {"cases": 0.0, "bottles": 0, "mrp": 0.0}
+            bm["pack_breakdown"][s_clean] = {"cases": 0.0, "bottles": 0, "mrp": 0.0, "pending_cases": 0.0, "pending_bottles": 0}
         bm["pack_breakdown"][s_clean]["cases"] += tot_eq
         bm["pack_breakdown"][s_clean]["bottles"] += b
         bm["pack_breakdown"][s_clean]["mrp"] += mrp_val
@@ -1954,9 +2020,8 @@ def _compute_movement_analytics_sync(
                 "imfl_cases": 0.0,
                 "cs_cases": 0.0,
                 "mrp": 0.0,
-                "indent_count": 0,
-                "dispatched_permits": 0,
-                "pending_permits": 0,
+                "dispatched_pids": set(),
+                "pending_pids": set(),
                 "active_days_set": set(),
                 "last_order_date": eff_k,
                 "brands_dict": {}
@@ -1964,8 +2029,9 @@ def _compute_movement_analytics_sync(
         pm = party_map[p_name]
         pm["dispatched_cases"] += tot_eq
         pm["mrp"] += mrp_val
-        pm["dispatched_permits"] += 1
-        pm["indent_count"] += 1
+        p_id_clean = str(p_id or "").strip()
+        if p_id_clean:
+            pm["dispatched_pids"].add(p_id_clean)
         pm["active_days_set"].add(eff_k)
         if not pm["district"] and dist:
             pm["district"] = dist
@@ -2035,6 +2101,15 @@ def _compute_movement_analytics_sync(
         brand_map[b_name]["pending_cases"] += tot_eq
         brand_map[b_name]["pending_bottles"] += b
 
+        # Also track pending volume per pack size under brand_map for complete bifurcation
+        s_clean_pending = normalize_pack_size(pack_size, prec.get("Size"))
+        if s_clean_pending not in brand_map[b_name]["pack_breakdown"]:
+            brand_map[b_name]["pack_breakdown"][s_clean_pending] = {
+                "cases": 0.0, "bottles": 0, "mrp": 0.0, "pending_cases": 0.0, "pending_bottles": 0
+            }
+        brand_map[b_name]["pack_breakdown"][s_clean_pending]["pending_cases"] += tot_eq
+        brand_map[b_name]["pack_breakdown"][s_clean_pending]["pending_bottles"] += b
+
         # Update party pending
         if p_name not in party_map:
             party_map[p_name] = {
@@ -2046,16 +2121,20 @@ def _compute_movement_analytics_sync(
                 "imfl_cases": 0.0,
                 "cs_cases": 0.0,
                 "mrp": 0.0,
-                "indent_count": 0,
-                "dispatched_permits": 0,
-                "pending_permits": 0,
+                "dispatched_pids": set(),
+                "pending_pids": set(),
                 "active_days_set": set(),
                 "last_order_date": "",
                 "brands_dict": {}
             }
         party_map[p_name]["pending_cases"] += tot_eq
-        party_map[p_name]["pending_permits"] += 1
-        party_map[p_name]["indent_count"] += 1
+        p_id_pending_clean = str(p_id or "").strip()
+        if p_id_pending_clean:
+            party_map[p_name]["pending_pids"].add(p_id_pending_clean)
+            party_total_order_ids.setdefault(p_name, set()).add(p_id_pending_clean)
+            prec_eff_k = get_record_effective_date_key(prec, default_date_key=target_recon_date_key or end_key)
+            if prec_eff_k[:6] == monthly_ym:
+                party_month_order_ids.setdefault(p_name, set()).add(p_id_pending_clean)
 
         # Warehouse pick-list aggregation
         s_clean = normalize_pack_size(pack_size, prec.get("Size"))
@@ -2117,6 +2196,16 @@ def _compute_movement_analytics_sync(
 
     net_godown_difference = round(godown_cases_sum - summary_tot_cases, 2) if has_godown_entries else None
 
+    # Last 10 operating days (up to end_key) for rolling moving-average velocity & trend
+    rolling_op_keys = sorted(rolling_brand_by_day.keys())[-10:]
+    rolling_window_days = len(rolling_op_keys)
+    rolling_date_labels = []
+    for rdk in rolling_op_keys:
+        try:
+            rolling_date_labels.append(datetime.strptime(rdk, "%Y%m%d").strftime("%d %b"))
+        except Exception:
+            rolling_date_labels.append(rdk)
+
     # Finalize category breakdown
     for cat_k, cinfo in cat_breakdown.items():
         cinfo["permits"] = len(cat_permits_sets.get(cat_k, set()))
@@ -2131,6 +2220,9 @@ def _compute_movement_analytics_sync(
         cinfo["lpl"] = round(cinfo["lpl"], 2)
         cinfo["share_pct"] = round((cinfo["cases"] / summary_tot_cases) * 100, 1) if summary_tot_cases > 0 else 0.0
         cinfo["velocity_per_day"] = round(cinfo["cases"] / effective_days, 1) if effective_days > 0 else 0.0
+        cat_roll_cases = sum(rolling_cat_by_day.get(rdk, {}).get(cat_k, 0.0) for rdk in rolling_op_keys)
+        cinfo["rolling_velocity_10d"] = round(cat_roll_cases / rolling_window_days, 1) if rolling_window_days > 0 else 0.0
+        cinfo["rolling_window_days"] = rolling_window_days
 
     # Finalize brands_full
     brands_full = []
@@ -2141,11 +2233,28 @@ def _compute_movement_analytics_sync(
             {"name": k, "cases": round(v["cases"], 2), "mrp": round(v["mrp"], 2)}
             for k, v in sorted(binfo["top_buyers_dict"].items(), key=lambda x: x[1]["cases"], reverse=True)[:5]
         ]
+        sorted_packs = sorted(
+            binfo["pack_breakdown"].items(),
+            key=lambda kv: (kv[1].get("cases", 0.0), kv[1].get("pending_cases", 0.0)),
+            reverse=True
+        )
         pack_bd_formatted = {
-            k: {"cases": round(v["cases"], 2), "bottles": v["bottles"], "mrp": round(v["mrp"], 2)}
-            for k, v in binfo["pack_breakdown"].items()
+            k: {
+                "cases": round(v.get("cases", 0.0), 2),
+                "bottles": v.get("bottles", 0),
+                "mrp": round(v.get("mrp", 0.0), 2),
+                "pending_cases": round(v.get("pending_cases", 0.0), 2),
+                "pending_bottles": v.get("pending_bottles", 0)
+            }
+            for k, v in sorted_packs
         }
         sparkline = [round(binfo["daily_cases"][d["date_key"]], 1) for d in daily_series]
+        period_vel = round(c_eq / effective_days, 1) if effective_days > 0 else 0.0
+        roll_series = [round(rolling_brand_by_day.get(rdk, {}).get(b_name, 0.0), 1) for rdk in rolling_op_keys]
+        roll_cases_total = round(sum(rolling_brand_by_day.get(rdk, {}).get(b_name, 0.0) for rdk in rolling_op_keys), 2)
+        roll_vel = round(roll_cases_total / rolling_window_days, 1) if rolling_window_days > 0 else 0.0
+        vel_vs_avg_pct = round(((period_vel - roll_vel) / roll_vel) * 100, 1) if roll_vel > 0 else None
+
         brands_full.append({
             "name": b_name,
             "category": binfo["category"],
@@ -2157,7 +2266,13 @@ def _compute_movement_analytics_sync(
             "total_mrp": round(binfo["total_mrp"], 2),
             "bulk_litres": round(binfo["bulk_litres"], 2),
             "lpl": round(binfo["lpl"], 2),
-            "velocity_per_day": round(c_eq / effective_days, 1) if effective_days > 0 else 0.0,
+            "velocity_per_day": period_vel,
+            "rolling_velocity_10d": roll_vel,
+            "rolling_window_days": rolling_window_days,
+            "rolling_10d_cases": roll_cases_total,
+            "rolling_sparkline_10d": roll_series,
+            "rolling_sparkline_dates": rolling_date_labels,
+            "velocity_vs_avg_pct": vel_vs_avg_pct,
             "share_pct": round((c_eq / summary_tot_cases) * 100, 1) if summary_tot_cases > 0 else 0.0,
             "pack_breakdown": pack_bd_formatted,
             "top_buyers": top_buyers_list,
@@ -2209,6 +2324,13 @@ def _compute_movement_analytics_sync(
             except Exception:
                 last_ord_str = last_ord_key
 
+        disp_pids = pinfo["dispatched_pids"]
+        pend_pids = pinfo["pending_pids"]
+        period_orders_cnt = len(disp_pids | pend_pids)
+        monthly_orders_cnt = len(party_month_order_ids.get(p_name, set()))
+        monthly_dispatched_cnt = len(party_month_dispatched_ids.get(p_name, set()))
+        total_orders_cnt = len(party_total_order_ids.get(p_name, set()))
+
         parties_full.append({
             "name": p_name,
             "district": pinfo["district"] or "ASSAM",
@@ -2218,9 +2340,15 @@ def _compute_movement_analytics_sync(
             "imfl_cases": round(pinfo["imfl_cases"], 2),
             "cs_cases": round(pinfo["cs_cases"], 2),
             "mrp": round(pinfo["mrp"], 2),
-            "indent_count": pinfo["indent_count"],
-            "dispatched_permits": pinfo["dispatched_permits"],
-            "pending_permits": pinfo["pending_permits"],
+            "indent_count": period_orders_cnt,
+            "dispatched_permits": len(disp_pids),
+            "pending_permits": len(pend_pids),
+            "monthly_orders": monthly_orders_cnt,
+            "monthly_dispatched_orders": monthly_dispatched_cnt,
+            "monthly_orders_label": monthly_orders_label,
+            "monthly_orders_short": monthly_orders_short,
+            "total_orders": total_orders_cnt,
+            "total_orders_since": total_orders_since,
             "active_days": act_cnt,
             "last_order_date": last_ord_str,
             "cadence_status": cadence,
@@ -2258,8 +2386,12 @@ def _compute_movement_analytics_sync(
     delta_mrp_pct = round(((summary_mrp - prev_tot_mrp) / prev_tot_mrp) * 100, 1) if prev_tot_mrp > 0 else None
     delta_permits_pct = round(((len(permits_set) - len(prev_permits_set)) / len(prev_permits_set)) * 100, 1) if len(prev_permits_set) > 0 else None
 
-    # 10. Compile raw permit items for ledger
-    all_permits_raw = [r for r, _ in completed_in_horizon] + pending_in_horizon
+    # 10. Compile raw permit items for ledger (canonicalize Pack Size on shallow copies without mutating cached files)
+    all_permits_raw = []
+    for raw_item in ([r for r, _ in completed_in_horizon] + pending_in_horizon):
+        item_copy = dict(raw_item)
+        item_copy["Pack Size"] = normalize_pack_size(item_copy.get("Pack Size"), item_copy.get("Size"))
+        all_permits_raw.append(item_copy)
 
     portal_meta = _get_portal_last_updated_meta(config_dir, fallback_mtime=cache_sig[1])
 
@@ -3118,6 +3250,8 @@ async def update_truck_status_endpoint(request: Request):
         incident_note = payload.get("incident_note")
         row_index = payload.get("row_index")
         supplier = payload.get("supplier")
+        permit_number = payload.get("permit_number")
+        pass_number = payload.get("pass_number")
 
         if not truck_number or not new_status:
             return JSONResponse(status_code=400, content={"error": "truck_number and new_status are required"})
@@ -3132,7 +3266,9 @@ async def update_truck_status_endpoint(request: Request):
             date_completed=date_completed,
             incident_note=incident_note,
             row_index=row_index,
-            supplier=supplier
+            supplier=supplier,
+            permit_number=permit_number,
+            pass_number=pass_number
         )
         return JSONResponse(content={"status": "success", "data": res})
     except Exception as e:

@@ -156,6 +156,7 @@ def test_empty_ghost_row_dropped():
 
 def test_pack_size_normalization():
     from reconciler import normalize_pack_size
+    from automation_utils import get_bottles_per_case
     assert normalize_pack_size("375") == "375/24"
     assert normalize_pack_size("375 ML") == "375/24"
     assert normalize_pack_size("375/24") == "375/24"
@@ -167,7 +168,47 @@ def test_pack_size_normalization():
     assert normalize_pack_size("700/6") == "700/6"
     assert normalize_pack_size("250/36") == "250/36"
     assert normalize_pack_size("600/20") == "600/20"
+    assert normalize_pack_size("300/40") == "300/40"
+    # Country Spirit bare sizes & synthetic historical fallback canonicalization
+    assert normalize_pack_size("600") == "600/20"
+    assert normalize_pack_size("", "600") == "600/20"
+    assert normalize_pack_size("600/12") == "600/20"
+    assert normalize_pack_size("300") == "300/40"
+    assert normalize_pack_size("", "300") == "300/40"
+    assert normalize_pack_size("300/24") == "300/40"
+    assert get_bottles_per_case(600) == 20
+    assert get_bottles_per_case("600", pack_size="600/12") == 20
+    assert get_bottles_per_case(300) == 40
+    assert get_bottles_per_case("300", pack_size="300/24") == 40
+    assert get_bottles_per_case(650) == 12
+    assert get_bottles_per_case(750) == 12
+    assert get_bottles_per_case(375) == 24
     print("✅ test_pack_size_normalization passed!")
+
+
+def test_country_spirit_modal_merge():
+    from main_permits import merge_brand_data
+    f34_lines = [
+        {"Product Name": "MASTI SPECIAL", "Category": "Country Spirit", "Size": "600", "Pack Size": "600/20", "Cases": 10, "Bottles": 0, "Bulk Litres": 120.0, "LPL": 48.0, "Total MRP": 0.0}
+    ]
+    modal_lines = [
+        {"Product Name": "MASTI SPECIAL", "Size": "600", "Cases": 10, "Bottles": 0, "Total MRP": 10573.50},
+        {"Product Name": "MASTI", "Size": "600", "Cases": 30, "Bottles": 0, "Total MRP": 31720.50},
+        {"Product Name": "MASTI SPECIAL", "Size": "300", "Cases": 5, "Bottles": 0, "Total MRP": 6166.15},
+    ]
+    merged = merge_brand_data(f34_lines, modal_lines)
+    assert len(merged) == 3
+    masti_600 = [m for m in merged if m["Product Name"] == "MASTI"][0]
+    assert masti_600["Pack Size"] == "600/20"
+    assert masti_600["Category"] == "Country Spirit"
+    assert masti_600["Bulk Litres"] == 360.0
+    assert masti_600["LPL"] == 144.0
+    masti_300 = [m for m in merged if m["Product Name"] == "MASTI SPECIAL" and m["Size"] == "300"][0]
+    assert masti_300["Pack Size"] == "300/40"
+    assert masti_300["Category"] == "Country Spirit"
+    assert masti_300["Bulk Litres"] == 60.0
+    assert masti_300["LPL"] == 24.0
+    print("✅ test_country_spirit_modal_merge passed!")
 
 def test_ghost_line_pruning():
     from reconciler import clean_permit_records

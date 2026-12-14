@@ -2,6 +2,15 @@
  * PermTrack Enterprise — API Communication Layer
  */
 const AppAPI = {
+  _movementCache: new Map(),
+  _movementCacheTTL: 90000,
+  _movementCacheMax: 15,
+  _trucksPrefetchStarted: false,
+
+  invalidateMovementCache() {
+    this._movementCache.clear();
+  },
+
   async fetchWithAuth(url, options = {}) {
     const defaultHeaders = {
       'Accept': 'application/json',
@@ -64,8 +73,11 @@ const AppAPI = {
     try {
       await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
     } finally {
+      this.invalidateMovementCache();
+      this._trucksPrefetchStarted = false;
       AppState.isAuthenticated = false;
       AppState.user = null;
+      AppState.trucksData = null;
       if (typeof window.renderAuthOverlay === 'function') {
         window.renderAuthOverlay(true);
       }
@@ -73,6 +85,24 @@ const AppAPI = {
   },
 
   async fetchMovementAnalytics(mode = 'day', date = null, startDate = null, endDate = null, signal = null, forceRefresh = false) {
+    const cacheKey = `${mode}|${date || ''}|${startDate || ''}|${endDate || ''}`;
+    if (forceRefresh) {
+      this.invalidateMovementCache();
+    } else {
+      const cached = this._movementCache.get(cacheKey);
+      if (cached && (Date.now() - cached.ts) < this._movementCacheTTL) {
+        // Refresh LRU order
+        this._movementCache.delete(cacheKey);
+        this._movementCache.set(cacheKey, cached);
+        AppState.movementData = cached.data;
+        if (cached.data.horizon && cached.data.horizon.available_dates) {
+          AppState.availableDates = cached.data.horizon.available_dates;
+        }
+        AppState.isLoadingMovement = false;
+        return cached.data;
+      }
+    }
+
     AppState.isLoadingMovement = true;
     const params = new URLSearchParams();
     params.set('mode', mode);
@@ -90,6 +120,12 @@ const AppAPI = {
       AppState.movementData = data;
       if (data.horizon && data.horizon.available_dates) {
         AppState.availableDates = data.horizon.available_dates;
+      }
+      // Store in client LRU cache for instant horizon switching
+      this._movementCache.set(cacheKey, { ts: Date.now(), data });
+      if (this._movementCache.size > this._movementCacheMax) {
+        const oldestKey = this._movementCache.keys().next().value;
+        this._movementCache.delete(oldestKey);
       }
       return data;
     } finally {
@@ -124,6 +160,7 @@ const AppAPI = {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${resp.status}: Failed to save godown count`);
     }
+    this.invalidateMovementCache();
     return await resp.json();
   },
 
@@ -159,6 +196,22 @@ const AppAPI = {
   },
 
   // Workspace 6: Trucks Endorsements API
+  prefetchTruckEndorsements() {
+    if (!AppState.isAuthenticated || AppState.trucksData || AppState.isLoadingTrucks || this._trucksPrefetchStarted) {
+      return;
+    }
+    this._trucksPrefetchStarted = true;
+    const run = () => {
+      if (!AppState.isAuthenticated || AppState.trucksData || AppState.isLoadingTrucks) return;
+      this.fetchTruckEndorsements(false).catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(run, { timeout: 2500 });
+    } else {
+      setTimeout(run, 1200);
+    }
+  },
+
   async fetchTruckEndorsements(force = false) {
     AppState.isLoadingTrucks = true;
     try {
@@ -172,7 +225,7 @@ const AppAPI = {
     }
   },
 
-  async updateTruckStatus(sheetName, truckNumber, endorsementDate, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null, rowIndex = null, supplier = null) {
+  async updateTruckStatus(sheetName, truckNumber, endorsementDate, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null, rowIndex = null, supplier = null, permitNumber = null, passNumber = null) {
     const payload = {
       sheet_name: sheetName,
       truck_number: truckNumber,
@@ -184,6 +237,12 @@ const AppAPI = {
       row_index: rowIndex,
       supplier: supplier
     };
+    if (permitNumber !== null && permitNumber !== undefined) {
+      payload.permit_number = permitNumber;
+    }
+    if (passNumber !== null && passNumber !== undefined) {
+      payload.pass_number = passNumber;
+    }
     const resp = await this.fetchWithAuth('/api/trucks/update-status', {
       method: 'POST',
       body: JSON.stringify(payload)

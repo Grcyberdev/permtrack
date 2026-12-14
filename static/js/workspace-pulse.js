@@ -9,11 +9,9 @@ const WorkspacePulse = {
 
     const data = AppState.movementData;
     if (!data) {
-      container.innerHTML = `
-        <div style="text-align:center;padding:5rem;color:var(--text-muted);">
-          <div style="font-size:0.9rem;font-weight:600;">Loading Overview...</div>
-        </div>
-      `;
+      container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+        ? AppComponents.renderSkeleton('pulse')
+        : `<div style="text-align:center;padding:5rem;color:var(--text-muted);"><div style="font-size:0.9rem;font-weight:600;">Loading Overview...</div></div>`;
       return;
     }
 
@@ -130,7 +128,7 @@ const WorkspacePulse = {
           <div class="kpi-subtitle">
             <span style="color:var(--accent-amber);font-weight:600;">${AppUtils.formatCurrencyINR(s.mtd_mrp || s.total_mrp, true)}</span>
             <span class="sep-dot">•</span>
-            <span>${s.mtd_active_days || s.active_days || 1} Operating Days</span>
+            <span>${(s.mtd_active_days || s.active_days || 1)} ${(s.mtd_active_days || s.active_days || 1) === 1 ? 'Operating Day' : 'Operating Days'}</span>
           </div>
         </div>
       </div>
@@ -140,6 +138,12 @@ const WorkspacePulse = {
     const beer = cat.BEER || { cases: 0, mrp: 0, share_pct: 0, velocity_per_day: 0 };
     const imfl = cat.IMFL || { cases: 0, mrp: 0, share_pct: 0, velocity_per_day: 0 };
     const cs = cat.CS || { cases: 0, mrp: 0, share_pct: 0, velocity_per_day: 0 };
+    const formatCatVel = (cobj) => {
+      if (isSingleDay && cobj.rolling_window_days > 1 && cobj.rolling_velocity_10d !== undefined) {
+        return `${cobj.rolling_window_days}d avg ${AppUtils.formatNumber(cobj.rolling_velocity_10d, 1)} cs/d`;
+      }
+      return `${AppUtils.formatNumber(cobj.velocity_per_day, 1)} cs/d`;
+    };
 
     const categoryStripHTML = `
       <div class="category-overview-card">
@@ -161,7 +165,7 @@ const WorkspacePulse = {
             <div class="cat-col-sub">
               <span>${AppUtils.formatCurrencyINR(beer.mrp, true)}</span>
               <span class="sep-dot">•</span>
-              <span>${AppUtils.formatNumber(beer.velocity_per_day, 1)} cs/d</span>
+              <span>${formatCatVel(beer)}</span>
             </div>
           </div>
 
@@ -174,7 +178,7 @@ const WorkspacePulse = {
             <div class="cat-col-sub">
               <span>${AppUtils.formatCurrencyINR(imfl.mrp, true)}</span>
               <span class="sep-dot">•</span>
-              <span>${AppUtils.formatNumber(imfl.velocity_per_day, 1)} cs/d</span>
+              <span>${formatCatVel(imfl)}</span>
             </div>
           </div>
 
@@ -187,124 +191,161 @@ const WorkspacePulse = {
             <div class="cat-col-sub">
               <span>${AppUtils.formatCurrencyINR(cs.mrp, true)}</span>
               <span class="sep-dot">•</span>
-              <span>${AppUtils.formatNumber(cs.velocity_per_day, 1)} cs/d</span>
+              <span>${formatCatVel(cs)}</span>
             </div>
           </div>
         </div>
       </div>
     `;
 
-    // 3. Context-Aware Visual Section
-    let visualSectionHTML = '';
-    if (!isSingleDay) {
-      // Multi-Day / Week / Month / Range View: Show interactive SVG timeline chart
-      visualSectionHTML = `
-        <div class="surface-panel" style="margin-bottom:1.25rem;">
+    // 3. Multi-Day Timeline Chart (shown above leaderboards in Week / Month / Range mode)
+    const timelineHTML = !isSingleDay ? `
+      <div class="surface-panel" style="margin-bottom:1.25rem;">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title">Dispatch Movement & Revenue Timeline</div>
+            <div class="panel-subtitle">Daily accumulation and MRP progression across ${horizon.display_label || 'selected horizon'}</div>
+          </div>
+          <div class="panel-action-hint">Click any bar to drill down</div>
+        </div>
+        <div class="panel-body">
+          ${AppComponents.renderTimelineChartSVG(data.daily_series || [])}
+        </div>
+      </div>
+    ` : '';
+
+    // 4. Operational Floor Breakdown (Pack-Size Movement + Pending Loading Bottlenecks)
+    // Placed BELOW Top Moving Brands & Top Ordering Retailers on both Desktop and Mobile
+    let allPacks = data.pack_sizes_full || [];
+    let allPickList = data.pending_pick_list || [];
+    if (catFilter !== 'ALL') {
+      allPacks = allPacks.filter(p => p.category === catFilter);
+      allPickList = allPickList.filter(item => item.category === catFilter);
+    }
+    const totalAllPackCases = allPacks.reduce((acc, p) => acc + (p.cases || 0), 0) || 1;
+    const totalPendingLoadCases = allPickList.reduce((acc, item) => acc + Number(item.total_cases_eq || item.cases || 0), 0);
+    const packSizes = allPacks.slice(0, 6);
+    const pickList = allPickList.slice(0, 6);
+
+    const fmtCompactCases = (val) => {
+      const n = Number(val || 0);
+      return Number.isInteger(n) ? AppUtils.formatInteger(n) : AppUtils.formatNumber(n);
+    };
+
+    const operationalHTML = `
+      <div class="day-breakdown-grid operational-floor-grid">
+        <!-- Left Column: Pack Size Movement -->
+        <div class="surface-panel ${packSizes.length === 0 ? 'surface-panel-compact' : ''}">
           <div class="panel-header">
             <div>
-              <div class="panel-title">Dispatch Movement & Revenue Timeline</div>
-              <div class="panel-subtitle">Daily accumulation and MRP progression across ${horizon.display_label || 'selected horizon'}</div>
+              <div class="panel-title">Pack-Size Movement</div>
+              <div class="panel-subtitle">Volume distribution by bottle size${isSingleDay ? ' for today' : ''}</div>
             </div>
-            <div class="panel-action-hint">Click any bar to drill down</div>
+            <a href="#" data-action="go-packs" class="panel-link">
+              All Packs →
+            </a>
           </div>
-          <div class="panel-body">
-            ${AppComponents.renderTimelineChartSVG(data.daily_series || [])}
+          <div class="panel-body" style="padding:${packSizes.length === 0 ? '0.65rem 1rem' : '0.75rem 1rem'};">
+            ${packSizes.length === 0 ? `
+              <div class="compact-empty-strip">
+                <span class="status-dot" style="background:var(--text-muted);opacity:0.6;flex-shrink:0;"></span>
+                <span>No dispatches yet — pack breakdown appears once passes are issued.</span>
+              </div>
+            ` : packSizes.map(p => {
+              const packName = p.size || p.pack_size || 'Unknown';
+              const pct = ((p.cases / totalAllPackCases) * 100).toFixed(1);
+              return `
+                <div class="pack-demand-row">
+                  <div class="pack-demand-label">
+                    <span class="pack-name">${AppUtils.escapeHtml(packName)}</span>
+                    <span class="pack-cases">${AppUtils.formatNumber(p.cases)} cs (${pct}%)</span>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-fill" style="width:${pct}%;"></div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
           </div>
         </div>
-      `;
-    } else {
-      // Single-Day Mode: Show 2-Column Daily Operational Breakdown (Pack-Size Demand + Floor Bottlenecks)
-      // Fix 3: use p.size and compute percentages against total of ALL pack_sizes_full
-      let allPacks = data.pack_sizes_full || [];
-      let pickList = data.pending_pick_list || [];
-      if (catFilter !== 'ALL') {
-        allPacks = allPacks.filter(p => p.category === catFilter);
-        pickList = pickList.filter(item => item.category === catFilter);
-      }
-      const totalAllPackCases = allPacks.reduce((acc, p) => acc + (p.cases || 0), 0) || 1;
-      const packSizes = allPacks.slice(0, 6);
-      pickList = pickList.slice(0, 6);
 
-      visualSectionHTML = `
-        <div class="day-breakdown-grid" style="margin-bottom:1.25rem;">
-          <!-- Left Column: Pack Size Movement -->
-          <div class="surface-panel">
-            <div class="panel-header">
-              <div>
-                <div class="panel-title">Pack-Size Movement</div>
-                <div class="panel-subtitle">Volume distribution by bottle size for today</div>
+        <!-- Right Column: Pending Floor Bottlenecks -->
+        <div class="surface-panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title-row">
+                <span class="panel-title">Pending Loading Bottlenecks</span>
+                ${allPickList.length > 0 ? `<span class="bottleneck-total-pill num-tabular">${fmtCompactCases(totalPendingLoadCases)} cs</span>` : ''}
               </div>
-              <a href="#" data-action="go-packs" class="panel-link">
-                All Packs →
-              </a>
+              <div class="panel-subtitle">Products waiting to be loaded from warehouse floor</div>
             </div>
-            <div class="panel-body" style="padding:0.75rem 1rem;">
-              ${packSizes.length === 0 ? `
-                <div style="text-align:center;padding:2rem;color:var(--text-muted);">No pack volume recorded</div>
-              ` : packSizes.map(p => {
-                const packName = p.size || p.pack_size || 'Unknown';
-                const pct = ((p.cases / totalAllPackCases) * 100).toFixed(1);
-                return `
-                  <div class="pack-demand-row">
-                    <div class="pack-demand-label">
-                      <span class="pack-name">${AppUtils.escapeHtml(packName)}</span>
-                      <span class="pack-cases">${AppUtils.formatNumber(p.cases)} cs (${pct}%)</span>
-                    </div>
-                    <div class="progress-track">
-                      <div class="progress-fill" style="width:${pct}%;"></div>
-                    </div>
-                  </div>
-                `;
-              }).join('')}
-            </div>
+            <a href="#" data-action="go-picklist" class="panel-link">
+              Pick-List →
+            </a>
           </div>
-
-          <!-- Right Column: Pending Floor Bottlenecks -->
-          <div class="surface-panel">
-            <div class="panel-header">
-              <div>
-                <div class="panel-title">Pending Loading Bottlenecks</div>
-                <div class="panel-subtitle">Products waiting to be loaded from warehouse floor</div>
+          <div class="panel-body" style="padding:${pickList.length === 0 ? '0.75rem 1rem' : '0'};">
+            ${pickList.length === 0 ? `
+              <div style="text-align:center;padding:2rem 1rem;color:var(--status-success);">
+                <div style="font-size:1.1rem;font-weight:700;margin-bottom:4px;">Floor Clear</div>
+                <div style="font-size:0.8rem;color:var(--text-muted);">All indents for this period have been officially issued and dispatched.</div>
               </div>
-              <a href="#" data-action="go-picklist" class="panel-link">
-                Pick-List →
-              </a>
-            </div>
-            <div class="panel-body" style="padding:0.75rem 1rem;">
-              ${pickList.length === 0 ? `
-                <div style="text-align:center;padding:2.5rem 1rem;color:var(--status-success);">
-                  <div style="font-size:1.2rem;font-weight:700;margin-bottom:4px;">Floor Clear</div>
-                  <div style="font-size:0.8rem;color:var(--text-muted);">All indents for this day have been officially issued and dispatched.</div>
-                </div>
-              ` : `
+            ` : `
+              <div class="desktop-table-view" style="padding:0.5rem 1rem 0.75rem 1rem;">
                 <table class="mini-data-table">
                   <thead>
                     <tr>
                       <th>Product / SKU</th>
                       <th>Pack</th>
-                      <th style="text-align:right;">Needed</th>
+                      <th style="text-align:right;">Qty to Load</th>
                       <th style="text-align:right;">Indents</th>
                     </tr>
                   </thead>
                   <tbody>
-                    ${pickList.map(item => `
-                      <tr>
-                        <td style="font-weight:600;">${AppUtils.escapeHtml(item.brand_name || item.brand)}</td>
-                        <td><span class="pack-pill">${AppUtils.escapeHtml(item.pack_size)}</span></td>
-                        <td class="cell-num" style="text-align:right;color:var(--status-warning);font-weight:700;">
-                          ${AppUtils.formatNumber(item.total_cases_eq || item.cases)} cs
-                        </td>
-                        <td class="cell-num" style="text-align:right;color:var(--text-muted);">${item.permits_count || 1} indents</td>
-                      </tr>
-                    `).join('')}
+                    ${pickList.map(item => {
+                      const bName = item.brand_name || item.brand || '';
+                      const cnt = item.permits_count || 1;
+                      return `
+                        <tr data-action="filter-pending-brand" data-brand="${AppUtils.escapeHtml(bName)}" style="cursor:pointer;" title="View pending indents for ${AppUtils.escapeHtml(bName)}">
+                          <td style="font-weight:600;">${AppUtils.escapeHtml(bName)}</td>
+                          <td><span class="pack-pill">${AppUtils.escapeHtml(item.pack_size)}</span></td>
+                          <td class="cell-num" style="text-align:right;color:var(--status-warning);font-weight:700;">
+                            ${fmtCompactCases(item.total_cases_eq || item.cases)} cs
+                          </td>
+                          <td class="cell-num" style="text-align:right;color:var(--text-muted);">${cnt} ${cnt === 1 ? 'indent' : 'indents'}</td>
+                        </tr>
+                      `;
+                    }).join('')}
                   </tbody>
                 </table>
-              `}
-            </div>
+              </div>
+              <div class="mobile-bottleneck-list mobile-cards-view">
+                ${pickList.map(item => {
+                  const bName = item.brand_name || item.brand || '';
+                  const cnt = item.permits_count || 1;
+                  return `
+                    <div class="bottleneck-row" data-action="filter-pending-brand" data-brand="${AppUtils.escapeHtml(bName)}">
+                      <div class="bottleneck-main">
+                        <div class="bottleneck-title">${AppUtils.escapeHtml(bName)}</div>
+                        <div class="bottleneck-meta">
+                          <span class="pack-pill">${AppUtils.escapeHtml(item.pack_size)}</span>
+                          <span class="bottleneck-indents">${cnt} ${cnt === 1 ? 'indent' : 'indents'}</span>
+                        </div>
+                      </div>
+                      <div class="bottleneck-qty-wrap">
+                        <div class="bottleneck-qty num-tabular">
+                          ${fmtCompactCases(item.total_cases_eq || item.cases)} <span class="unit">cs</span>
+                        </div>
+                        <span class="row-chevron" aria-hidden="true">›</span>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            `}
           </div>
         </div>
-      `;
-    }
+      </div>
+    `;
 
     // 4. Bottom Dual Tables: Top 10 Moving Brands vs Top 10 Ordering Retailers
     let brandsList = data.brands_full || [];
@@ -341,7 +382,7 @@ const WorkspacePulse = {
             </a>
           </div>
           <div class="panel-body" style="padding:0;">
-            <div class="leaderboard-table-wrap">
+            <div class="leaderboard-table-wrap desktop-table-view">
               <table class="leaderboard-table">
                 <thead>
                   <tr>
@@ -377,6 +418,29 @@ const WorkspacePulse = {
                 </tbody>
               </table>
             </div>
+            <div class="mobile-ranked-list mobile-cards-view">
+              ${topBrands.length === 0 ? `
+                <div style="text-align:center;padding:2rem;color:var(--text-muted);font-size:0.82rem;">No brand activity</div>
+              ` : topBrands.map((b, i) => {
+                const barW = Math.max(4, Math.round((b.dispatched_cases / maxBrandCases) * 100));
+                return `
+                  <div class="ranked-list-row" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}">
+                    <span class="ranked-list-idx">${String(i + 1).padStart(2, '0')}</span>
+                    <div class="ranked-list-main">
+                      <div class="ranked-list-title">${AppUtils.escapeHtml(b.name)}</div>
+                      <div class="ranked-list-meta-row">
+                        ${AppComponents.renderCategoryBadge(b.category)}
+                        <div class="ranked-list-bar"><div class="bar-fill" style="width:${barW}%;"></div></div>
+                      </div>
+                    </div>
+                    <div class="ranked-list-metrics">
+                      <div class="ranked-list-cases num-tabular">${AppUtils.formatNumber(b.dispatched_cases)} <span class="unit">cs</span></div>
+                      <div class="ranked-list-mrp num-tabular">${AppUtils.formatCurrencyINR(b.total_mrp, true)}</div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
           </div>
         </div>
 
@@ -392,7 +456,7 @@ const WorkspacePulse = {
             </a>
           </div>
           <div class="panel-body" style="padding:0;">
-            <div class="leaderboard-table-wrap">
+            <div class="leaderboard-table-wrap desktop-table-view">
               <table class="leaderboard-table">
                 <thead>
                   <tr>
@@ -408,12 +472,16 @@ const WorkspacePulse = {
                     <tr><td colspan="5" style="text-align:center;padding:2rem;color:var(--text-muted);">No retailer activity</td></tr>
                   ` : topParties.map((p, i) => {
                     const barW = Math.max(4, Math.round((p.dispatched_cases / maxPartyCases) * 100));
+                    const mOrders = (p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : (p.indent_count || 0);
+                    const mShort = p.monthly_orders_short || 'Mo';
+                    const tOrders = (p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : mOrders;
+                    const ordersMeta = `${mOrders} ${mOrders === 1 ? 'order' : 'orders'} (${mShort}) • ${tOrders} total`;
                     return `
                       <tr data-action="inspect-party" data-name="${AppUtils.escapeHtml(p.name)}" style="cursor:pointer;">
                         <td class="rank-num">${i + 1}</td>
                         <td class="brand-cell">
                           <div class="brand-name-main">${AppUtils.escapeHtml(p.name)}</div>
-                          <div class="party-district-meta">${AppUtils.escapeHtml(p.district || 'Assam')} • ${p.indent_count} indents</div>
+                          <div class="party-district-meta">${AppUtils.escapeHtml(p.district || 'Assam')} • ${ordersMeta}</div>
                         </td>
                         <td class="cell-num" style="text-align:right;font-weight:700;">${AppUtils.formatNumber(p.dispatched_cases)}</td>
                         <td>
@@ -428,12 +496,38 @@ const WorkspacePulse = {
                 </tbody>
               </table>
             </div>
+            <div class="mobile-ranked-list mobile-cards-view">
+              ${topParties.length === 0 ? `
+                <div style="text-align:center;padding:2rem;color:var(--text-muted);font-size:0.82rem;">No retailer activity</div>
+              ` : topParties.map((p, i) => {
+                const barW = Math.max(4, Math.round((p.dispatched_cases / maxPartyCases) * 100));
+                const mOrders = (p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : (p.indent_count || 0);
+                const mShort = p.monthly_orders_short || 'Mo';
+                const tOrders = (p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : mOrders;
+                return `
+                  <div class="ranked-list-row" data-action="inspect-party" data-name="${AppUtils.escapeHtml(p.name)}">
+                    <span class="ranked-list-idx">${String(i + 1).padStart(2, '0')}</span>
+                    <div class="ranked-list-main">
+                      <div class="ranked-list-title">${AppUtils.escapeHtml(p.name)}</div>
+                      <div class="ranked-list-meta-row">
+                        <span class="ranked-list-sub">${AppUtils.escapeHtml(p.district || 'Assam')} · ${mOrders} (${mShort}) · ${tOrders} tot</span>
+                        <div class="ranked-list-bar"><div class="bar-fill bar-fill-party" style="width:${barW}%;"></div></div>
+                      </div>
+                    </div>
+                    <div class="ranked-list-metrics">
+                      <div class="ranked-list-cases num-tabular">${AppUtils.formatNumber(p.dispatched_cases)} <span class="unit">cs</span></div>
+                      <div class="ranked-list-mrp num-tabular">${AppUtils.formatCurrencyINR(p.mrp, true)}</div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
           </div>
         </div>
       </div>
     `;
 
-    container.innerHTML = kpiHTML + categoryStripHTML + visualSectionHTML + leaderboardsHTML;
+    container.innerHTML = kpiHTML + categoryStripHTML + timelineHTML + leaderboardsHTML + operationalHTML;
 
     // Delegated event listener for quote-safe click handling (Fix 5)
     if (!container._delegatedPulseListener) {
@@ -454,6 +548,12 @@ const WorkspacePulse = {
         } else if (action === 'go-pending-indents') {
           AppState.activeWorkspace = 'indents';
           AppState.indentStatusTab = 'PENDING';
+          window.syncWorkspaceTabs();
+          renderActiveWorkspace();
+        } else if (action === 'filter-pending-brand') {
+          AppState.activeWorkspace = 'indents';
+          AppState.indentStatusTab = 'PENDING';
+          AppState.indentSearchQuery = target.dataset.brand || '';
           window.syncWorkspaceTabs();
           renderActiveWorkspace();
         } else if (action === 'view-month') {

@@ -26,6 +26,7 @@
     if (isAuthed) {
       await refreshCurrentHorizon();
       initScraperWebSocket();
+      AppAPI.prefetchTruckEndorsements();
     }
   });
 
@@ -117,7 +118,7 @@
   function updateThemeColorMeta(theme) {
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', theme === 'dark' ? '#090B10' : '#F8FAFC');
+      meta.setAttribute('content', theme === 'dark' ? '#11151F' : '#FFFFFF');
     }
   }
 
@@ -211,6 +212,7 @@
       AppUtils.showToast('Terminal session authorized', 'success');
       await refreshCurrentHorizon();
       initScraperWebSocket();
+      AppAPI.prefetchTruckEndorsements();
     } catch (err) {
       if (errEl) errEl.innerText = err.message || 'Login failed';
     } finally {
@@ -232,7 +234,11 @@
       await AppAPI.logout();
     } catch (e) {}
     AppState.movementData = null;
+    AppState.trucksData = null;
     AppState.scraperLogs = [];
+    if (typeof AppAPI !== 'undefined' && AppAPI.invalidateMovementCache) {
+      AppAPI.invalidateMovementCache();
+    }
     document.querySelectorAll('.workspace-view').forEach(v => v.innerHTML = '');
     showAuthModal(true);
   };
@@ -496,14 +502,17 @@
         const contentEl = document.getElementById(`workspace-${ws}-content`);
         if (contentEl) {
           contentEl.innerHTML = `
-            <div style="text-align:center;padding:5rem 1rem;color:var(--text-muted);max-width:480px;margin:2rem auto;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);">
-              <div style="font-size:2.5rem;margin-bottom:0.75rem;">📡</div>
-              <div style="font-weight:700;font-size:1.1rem;color:var(--text-primary);margin-bottom:0.5rem;">Connection to Excise Terminal Interrupted</div>
-              <div style="font-size:0.85rem;line-height:1.5;margin-bottom:1.5rem;">
+            <div class="surface-panel" style="text-align:center;padding:3.5rem 1.5rem;color:var(--text-muted);max-width:480px;margin:2rem auto;">
+              <div class="empty-state-icon" style="margin:0 auto 0.85rem auto;color:var(--accent-amber);border-color:rgba(245,158,11,0.3);background:var(--accent-amber-glow);">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+              </div>
+              <div style="font-weight:700;font-size:1.05rem;color:var(--text-primary);margin-bottom:0.45rem;">Connection to Excise Terminal Interrupted</div>
+              <div style="font-size:0.84rem;line-height:1.5;margin-bottom:1.25rem;">
                 ${AppUtils.escapeHtml(errMsg)}
               </div>
-              <button class="action-btn" onclick="window.refreshCurrentHorizon(true, true)" style="margin:0 auto;padding:8px 20px;font-weight:600;background:var(--accent-amber);color:#090B10;border:none;cursor:pointer;">
-                🔄 Reconnect & Refresh
+              <button type="button" class="action-btn" onclick="window.refreshCurrentHorizon(true, true)" style="margin:0 auto;padding:8px 18px;font-weight:700;background:var(--accent-amber);color:#090B10;border:none;cursor:pointer;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                <span>Reconnect &amp; Refresh</span>
               </button>
             </div>
           `;
@@ -564,9 +573,22 @@
     if (btnBack) btnBack.disabled = !canStepBack;
     if (btnForward) btnForward.disabled = !canStepForward;
 
+    const jumpTodayBtn = document.getElementById('jump-today-btn');
+    if (jumpTodayBtn) {
+      const showToday = (mode === 'day' && canStepForward) || (mode === 'range');
+      jumpTodayBtn.style.display = showToday ? 'inline-flex' : 'none';
+    }
+
     // Fix 8: Update PDF menu item label
     updatePdfExportLabel(horizon);
   }
+
+  window.jumpToToday = function() {
+    AppState.horizonMode = 'day';
+    AppState.anchorDate = null;
+    syncStateToUrlHash();
+    window.refreshCurrentHorizon();
+  };
 
   // Fix 8: "Download Daily PDF (DD-Mon-YYYY)"
   function updatePdfExportLabel(horizon) {
@@ -1034,7 +1056,7 @@
           if (now - lastWsDataRefresh > 10000) {
             lastWsDataRefresh = now;
             AppUtils.showToast('Live portal sync completed — refreshing terminal...', 'info');
-            window.refreshCurrentHorizon(false);
+            window.refreshCurrentHorizon(false, true);
           }
         }
       };
@@ -1081,11 +1103,14 @@
     AppState.productSearchQuery = '';
     AppState.indentSearchQuery = '';
     AppState.partySearchQuery = '';
-    AppState.trucksSearchQuery = '';
-    AppState.godownSearchQuery = '';
-    if (typeof WorkspaceTrucks !== 'undefined') {
-      WorkspaceTrucks._searchQuery = '';
-      WorkspaceTrucks._activeStatusTab = 'ALL';
+    AppState.truckSearchQuery = '';
+    AppState.truckSupplierFilter = '';
+    AppState.godownVarianceOnly = false;
+    if (AppState.activeWorkspace === 'trucks') {
+      AppState.truckStatusTab = 'ALL';
+    }
+    if (AppState.activeWorkspace === 'indents') {
+      AppState.indentStatusTab = 'ALL';
     }
     window.syncCategoryFilterChips();
     syncStateToUrlHash();
@@ -1100,6 +1125,9 @@
     const prevWs = AppState.activeWorkspace;
     AppState.activeWorkspace = ws;
     syncWorkspaceTabs();
+    if (prevWs !== ws) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
 
     if (ws === 'godown' && AppState.horizonMode === 'day') {
       const dayDateKey = (AppState.movementData && AppState.movementData.horizon)
@@ -1131,6 +1159,7 @@
 
   window.syncWorkspaceTabs = function() {
     const ws = AppState.activeWorkspace;
+    document.body.setAttribute('data-active-ws', ws || 'pulse');
 
     document.querySelectorAll('.desktop-workspace-nav .nav-tab-btn').forEach(t => {
       t.classList.toggle('active', t.getAttribute('data-ws') === ws);
@@ -1210,37 +1239,67 @@
       <div class="drawer-divider"></div>
 
       <div class="drawer-section">
-        <div class="drawer-section-title">Itemised Products (${g.lines.length} SKUs • ${AppUtils.formatNumber(g.totalEqCases)} cs)</div>
-        <table class="mini-data-table">
-          <thead>
-            <tr>
-              <th>Product Name</th>
-              <th>Pack</th>
-              <th style="text-align:right;">Cases</th>
-              <th style="text-align:right;">Btls</th>
-              <th style="text-align:right;">MRP (₹)</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${g.lines.map(l => `
+        <div class="drawer-section-title">Itemised Products (${g.lines.length} ${g.lines.length === 1 ? 'SKU' : 'SKUs'} • ${AppUtils.formatNumber(g.totalEqCases)} cs)</div>
+        <div class="drawer-desktop-table">
+          <table class="mini-data-table">
+            <thead>
               <tr>
-                <td style="font-weight:600;">${AppUtils.escapeHtml(l['Product Name'] || l.ProductName)}</td>
-                <td><span class="pack-pill">${AppUtils.escapeHtml(l['Pack Size'] || l.Size)}</span></td>
-                <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(l.Cases || 0, 0)}</td>
-                <td class="cell-num" style="text-align:right;color:var(--text-muted);">${AppUtils.formatInteger(l.Bottles || 0)}</td>
-                <td class="cell-num" style="text-align:right;font-weight:700;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(l['Total MRP'] || l.TotalMRP)}</td>
+                <th>Product Name</th>
+                <th>Pack</th>
+                <th style="text-align:right;">Cases</th>
+                <th style="text-align:right;">Btls</th>
+                <th style="text-align:right;">MRP (₹)</th>
               </tr>
-            `).join('')}
-          </tbody>
-          <tfoot>
-            <tr style="font-weight:700;border-top:1px solid var(--border-strong);">
-              <td colspan="2">Total Value</td>
-              <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(g.totalCases, 0)}</td>
-              <td class="cell-num" style="text-align:right;">${AppUtils.formatInteger(g.totalBottles)}</td>
-              <td class="cell-num" style="text-align:right;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(g.totalMRP)}</td>
-            </tr>
-          </tfoot>
-        </table>
+            </thead>
+            <tbody>
+              ${g.lines.map(l => `
+                <tr>
+                  <td style="font-weight:600;">${AppUtils.escapeHtml(l['Product Name'] || l.ProductName)}</td>
+                  <td><span class="pack-pill">${AppUtils.escapeHtml(l['Pack Size'] || l.Size)}</span></td>
+                  <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(l.Cases || 0, 0)}</td>
+                  <td class="cell-num" style="text-align:right;color:var(--text-muted);">${AppUtils.formatInteger(l.Bottles || 0)}</td>
+                  <td class="cell-num" style="text-align:right;font-weight:700;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(l['Total MRP'] || l.TotalMRP)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+            <tfoot>
+              <tr style="font-weight:700;border-top:1px solid var(--border-strong);">
+                <td colspan="2">Total Value</td>
+                <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(g.totalCases, 0)}</td>
+                <td class="cell-num" style="text-align:right;">${AppUtils.formatInteger(g.totalBottles)}</td>
+                <td class="cell-num" style="text-align:right;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(g.totalMRP)}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+        <div class="drawer-mobile-sku-wrap">
+          <div class="mobile-sku-list">
+            ${g.lines.map(l => {
+              const btlCount = parseInt(l.Bottles || 0, 10);
+              return `
+                <div class="mobile-sku-row">
+                  <div class="mobile-sku-main">
+                    <div class="mobile-sku-name">${AppUtils.escapeHtml(l['Product Name'] || l.ProductName)}</div>
+                    <div class="mobile-sku-tags">
+                      <span class="pack-pill">${AppUtils.escapeHtml(l['Pack Size'] || l.Size)}</span>
+                      ${btlCount > 0 ? `<span class="mobile-sku-btls num-tabular">+${AppUtils.formatInteger(btlCount)} btls</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="mobile-sku-metrics">
+                    <div class="mobile-sku-cases num-tabular">${AppUtils.formatNumber(l.Cases || 0, 0)} <span class="unit">cs</span></div>
+                    <div class="mobile-sku-mrp num-tabular">${AppUtils.formatCurrencyINR(l['Total MRP'] || l.TotalMRP)}</div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          <div class="mobile-sku-total-bar">
+            <span>Total Value</span>
+            <span class="num-tabular" style="color:var(--accent-amber);font-weight:700;">
+              ${AppUtils.formatNumber(g.totalCases, 0)} cs${g.totalBottles > 0 ? ` · ${AppUtils.formatInteger(g.totalBottles)} btls` : ''} · ${AppUtils.formatCurrencyINR(g.totalMRP)}
+            </span>
+          </div>
+        </div>
       </div>
     `;
 
@@ -1264,9 +1323,18 @@
     titleEl.innerText = p.name;
     subEl.innerText = `District: ${p.district || 'Assam'} • Cadence: ${p.cadence_status.toUpperCase()}`;
 
+    const mOrders = (p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : (p.indent_count || 0);
+    const mLabel = p.monthly_orders_label || 'This Month';
+    const tOrders = (p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : mOrders;
+    const isMonthView = AppState.horizonMode === 'month';
+    const mSubText = isMonthView
+      ? `${p.monthly_dispatched_orders !== undefined ? p.monthly_dispatched_orders : p.dispatched_permits} dispatched${p.pending_permits > 0 ? ` • ${p.pending_permits} pending` : ''}`
+      : `${p.indent_count} ${p.indent_count === 1 ? 'order' : 'orders'} in selected period`;
+    const tSubText = p.total_orders_since ? `Since ${p.total_orders_since}` : 'All recorded history';
+
     bodyEl.innerHTML = `
-      <div style="display:flex;gap:0.5rem;margin-bottom:1.25rem;flex-wrap:wrap;">
-        <button class="action-btn" data-action="view-party-indents" data-party="${AppUtils.escapeHtml(p.name)}" style="background:var(--accent-amber);color:#090B10;font-weight:700;">
+      <div class="drawer-action-bar">
+        <button class="action-btn" data-action="view-party-indents" data-party="${AppUtils.escapeHtml(p.name)}" style="background:var(--accent-amber);color:#090B10;font-weight:700;border-color:transparent;">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           <span>View Retailer's Indents</span>
         </button>
@@ -1281,13 +1349,22 @@
         <div class="detail-key-value-grid">
           <div class="kv-item"><span class="kv-key">Total Volume Bought</span><span class="kv-val">${AppUtils.formatNumber(p.dispatched_cases)} cs</span></div>
           <div class="kv-item"><span class="kv-key">Total Turnover (MRP)</span><span class="kv-val" style="color:var(--accent-amber);">${AppUtils.formatCurrencyINR(p.mrp)}</span></div>
+          <div class="kv-item">
+            <span class="kv-key">Orders (${AppUtils.escapeHtml(mLabel)})</span>
+            <span class="kv-val">${AppUtils.formatInteger(mOrders)} ${mOrders === 1 ? 'order' : 'orders'}</span>
+            <span class="kv-sub">${AppUtils.escapeHtml(mSubText)}</span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-key">Total Orders (All-Time)</span>
+            <span class="kv-val">${AppUtils.formatInteger(tOrders)} ${tOrders === 1 ? 'order' : 'orders'}</span>
+            <span class="kv-sub">${AppUtils.escapeHtml(tSubText)}</span>
+          </div>
           <div class="kv-item"><span class="kv-key">Beer Cases</span><span class="kv-val" style="color:var(--brand-beer);">${AppUtils.formatNumber(p.beer_cases)} cs</span></div>
           <div class="kv-item"><span class="kv-key">IMFL Spirits</span><span class="kv-val" style="color:var(--brand-imfl);">${AppUtils.formatNumber(p.imfl_cases)} cs</span></div>
           <div class="kv-item"><span class="kv-key">Country Spirit</span><span class="kv-val" style="color:var(--brand-cs);">${AppUtils.formatNumber(p.cs_cases)} cs</span></div>
-          <div class="kv-item"><span class="kv-key">Indents Placed</span><span class="kv-val">${p.indent_count} indents</span></div>
+          <div class="kv-item"><span class="kv-key">Pending in Bond</span><span class="kv-val" style="color:${p.pending_cases > 0 ? 'var(--status-warning)' : 'var(--text-muted)'};">${AppUtils.formatNumber(p.pending_cases)} cs</span></div>
           <div class="kv-item"><span class="kv-key">Active Order Days (30D)</span><span class="kv-val">${p.active_days} days</span></div>
           <div class="kv-item"><span class="kv-key">Last Order Date</span><span class="kv-val">${p.last_order_date || '—'}</span></div>
-          <div class="kv-item"><span class="kv-key">Pending in Bond</span><span class="kv-val" style="color:var(--status-warning);">${AppUtils.formatNumber(p.pending_cases)} cs</span></div>
         </div>
       </div>
 
@@ -1307,7 +1384,7 @@
     openDrawer(true);
   };
 
-  // Fix 5: Accepts decoded brandName directly
+  // Fix 5: Accepts decoded brandName directly — upgraded with Pack-Size Bifurcation & Rolling 10d Moving Avg
   window.inspectBrand = function(brandName) {
     const data = AppState.movementData;
     if (!data || !data.brands_full) return;
@@ -1321,36 +1398,161 @@
     const subEl = document.getElementById('drawer-subtitle');
     const bodyEl = document.getElementById('drawer-body');
 
+    const isSingleDay = (AppState.horizonMode === 'day') || ((data.daily_series || []).length <= 1);
+    const winDays = b.rolling_window_days || 0;
+    const rollVel = (b.rolling_velocity_10d !== undefined && b.rolling_velocity_10d !== null) ? b.rolling_velocity_10d : b.velocity_per_day;
+    const deltaPct = b.velocity_vs_avg_pct;
+    const deltaBadgeHTML = (b.dispatched_cases > 0 && deltaPct !== null && deltaPct !== undefined && !isNaN(deltaPct) && winDays > 1)
+      ? `<span class="brand-vel-delta ${deltaPct > 0 ? 'is-up' : (deltaPct < 0 ? 'is-down' : 'is-flat')}">${deltaPct > 0 ? '+' : ''}${Number(deltaPct).toFixed(1)}%</span>`
+      : '';
+
+    const avgRatePerCase = b.dispatched_cases > 0 ? (b.total_mrp / b.dispatched_cases) : 0;
+
+    // Sort pack-size bifurcation by (dispatched + pending) desc
+    const packEntries = Object.entries(b.pack_breakdown || {}).sort((a, c) =>
+      ((c[1].cases || 0) + (c[1].pending_cases || 0)) - ((a[1].cases || 0) + (a[1].pending_cases || 0))
+    );
+    const totalPackDispatched = packEntries.reduce((s, [, info]) => s + (Number(info.cases) || 0), 0);
+    const totalPackPending = packEntries.reduce((s, [, info]) => s + (Number(info.pending_cases) || 0), 0);
+    const hasPackPending = totalPackPending > 0;
+
+    const trendSeries = (b.rolling_sparkline_10d && b.rolling_sparkline_10d.length >= 2) ? b.rolling_sparkline_10d : (b.daily_sparkline || []);
+    const trendDates = (b.rolling_sparkline_dates && b.rolling_sparkline_dates.length === trendSeries.length) ? b.rolling_sparkline_dates : [];
+    const trendChartHTML = (trendSeries.length >= 2 && typeof AppComponents.renderBrandVelocityMiniChart === 'function')
+      ? `
+        <div class="drawer-section">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.45rem;">
+            <div class="drawer-section-title" style="margin:0;">${winDays > 0 ? `${winDays}-Operating-Day Velocity Trend` : 'Daily Movement Trend'}</div>
+            <span class="num-tabular" style="font-size:0.72rem;color:var(--text-muted);">${b.rolling_10d_cases !== undefined ? `${AppUtils.formatNumber(b.rolling_10d_cases, 0)} cs total` : ''}</span>
+          </div>
+          ${AppComponents.renderBrandVelocityMiniChart(trendSeries, trendDates, rollVel)}
+        </div>
+        <div class="drawer-divider"></div>
+      `
+      : '';
+
+    const packBifurcationHTML = `
+      <div class="drawer-section">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.55rem;">
+          <div class="drawer-section-title" style="margin:0;">Pack-Size Bifurcation (${packEntries.length} ${packEntries.length === 1 ? 'Pack' : 'Packs'})</div>
+          ${hasPackPending ? `<span class="bottleneck-total-pill num-tabular">+${AppUtils.formatNumber(totalPackPending)} cs pending</span>` : ''}
+        </div>
+        ${packEntries.length === 0 ? `
+          <div style="padding:0.9rem;text-align:center;color:var(--text-muted);font-size:0.8rem;background:var(--bg-elevated);border-radius:var(--radius-sm);border:1px solid var(--border-hairline);">
+            No pack-size breakdown recorded for this period.
+          </div>
+        ` : `
+          <div class="brand-pack-bif-list">
+            ${packEntries.map(([sz, info]) => {
+              const disp = Number(info.cases || 0);
+              const pend = Number(info.pending_cases || 0);
+              const btls = parseInt(info.bottles || 0, 10);
+              const mrp = Number(info.mrp || 0);
+              const sharePct = totalPackDispatched > 0 ? ((disp / totalPackDispatched) * 100) : 0;
+              const barW = disp > 0 ? Math.max(4, Math.round(sharePct)) : 0;
+              return `
+                <div class="brand-pack-bif-row">
+                  <div class="brand-pack-bif-top">
+                    <div class="brand-pack-bif-left">
+                      <span class="pack-pill">${AppUtils.escapeHtml(sz)}</span>
+                      ${disp > 0 ? `<span class="brand-pack-share num-tabular">${sharePct.toFixed(1)}%</span>` : ''}
+                      ${btls > 0 ? `<span class="mobile-sku-btls num-tabular">+${AppUtils.formatInteger(btls)} btls</span>` : ''}
+                    </div>
+                    <div class="brand-pack-bif-right num-tabular">
+                      <span class="brand-pack-cases">${AppUtils.formatNumber(disp)} <span class="unit">cs</span></span>
+                      ${pend > 0 ? `<span class="brand-pack-pending">+${AppUtils.formatNumber(pend)} pend</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="brand-pack-bif-bottom">
+                    <div class="brand-pack-bar-track">
+                      <div class="brand-pack-bar-fill" style="width:${barW}%;"></div>
+                    </div>
+                    <span class="brand-pack-mrp num-tabular">${mrp > 0 ? AppUtils.formatCurrencyINR(mrp) : '—'}</span>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      </div>
+    `;
+
     titleEl.innerText = b.name;
     subEl.innerText = `Category: ${b.category} • Share: ${b.share_pct}% of bond volume`;
 
+    const velLabel = isSingleDay
+      ? (winDays > 1 ? `${winDays}-Day Moving Avg` : 'Daily Velocity')
+      : 'Daily Velocity';
+    const velMainVal = isSingleDay && winDays > 0
+      ? `${AppUtils.formatNumber(rollVel, 1)} cs/d`
+      : `${AppUtils.formatNumber(b.velocity_per_day, 1)} cs/d`;
+    const velSubText = isSingleDay
+      ? (winDays > 1 ? `Today vs ${winDays}-op-day avg` : 'Single operating day')
+      : (winDays > 1 ? `${winDays}d avg: ${AppUtils.formatNumber(rollVel, 1)} cs/d` : '');
+
     bodyEl.innerHTML = `
-      <div style="display:flex;gap:0.5rem;margin-bottom:1.25rem;flex-wrap:wrap;">
-        <button class="action-btn" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" style="background:var(--accent-amber);color:#090B10;font-weight:700;">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-          <span>View Indents for Brand</span>
+      <div class="drawer-action-bar">
+        <button type="button" class="action-btn" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" style="background:var(--accent-amber);color:#090B10;font-weight:700;border-color:transparent;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span>View Indents</span>
+        </button>
+        <button type="button" class="action-btn" data-action="copy-brand-summary" data-brand="${AppUtils.escapeHtml(b.name)}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>Copy Brand Brief</span>
         </button>
       </div>
 
       <div class="drawer-section">
         <div class="drawer-section-title">Brand Movement Metrics</div>
         <div class="detail-key-value-grid">
-          <div class="kv-item"><span class="kv-key">Dispatched Cases</span><span class="kv-val">${AppUtils.formatNumber(b.dispatched_cases)} cs</span></div>
-          <div class="kv-item"><span class="kv-key">Pending Cases</span><span class="kv-val" style="color:var(--status-warning);">${AppUtils.formatNumber(b.pending_cases)} cs</span></div>
-          <div class="kv-item"><span class="kv-key">Total MRP</span><span class="kv-val" style="color:var(--accent-amber);">${AppUtils.formatCurrencyINR(b.total_mrp)}</span></div>
-          <div class="kv-item"><span class="kv-key">Daily Velocity</span><span class="kv-val">${AppUtils.formatNumber(b.velocity_per_day, 1)} cs/d</span></div>
+          <div class="kv-item">
+            <span class="kv-key">Dispatched Cases</span>
+            <span class="kv-val">${AppUtils.formatNumber(b.dispatched_cases)} cs</span>
+            ${b.bottles > 0 ? `<span class="kv-sub">${AppUtils.formatInteger(b.bottles)} loose btls</span>` : ''}
+          </div>
+          <div class="kv-item">
+            <span class="kv-key">Pending in Bond</span>
+            <span class="kv-val" style="color:${b.pending_cases > 0 ? 'var(--status-warning)' : 'var(--text-muted)'};">${AppUtils.formatNumber(b.pending_cases)} cs</span>
+            ${b.pending_bottles > 0 ? `<span class="kv-sub">${AppUtils.formatInteger(b.pending_bottles)} loose btls</span>` : ''}
+          </div>
+          <div class="kv-item">
+            <span class="kv-key">Total MRP</span>
+            <span class="kv-val" style="color:var(--accent-amber);">${AppUtils.formatCurrencyINR(b.total_mrp)}</span>
+            ${avgRatePerCase > 0 ? `<span class="kv-sub">Avg ₹${AppUtils.formatNumber(avgRatePerCase, 0)}/cs</span>` : ''}
+          </div>
+          <div class="kv-item">
+            <span class="kv-key">${velLabel}</span>
+            <span class="kv-val" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>${velMainVal}</span>
+              ${deltaBadgeHTML}
+            </span>
+            ${velSubText ? `<span class="kv-sub">${velSubText}</span>` : ''}
+          </div>
           <div class="kv-item"><span class="kv-key">Bulk Litres</span><span class="kv-val">${AppUtils.formatNumber(b.bulk_litres, 1)} L</span></div>
           <div class="kv-item"><span class="kv-key">LPL</span><span class="kv-val">${AppUtils.formatNumber(b.lpl, 1)} L</span></div>
         </div>
       </div>
 
+      <div class="drawer-divider"></div>
+
+      ${packBifurcationHTML}
+
+      <div class="drawer-divider"></div>
+
+      ${trendChartHTML}
+
       <div class="drawer-section">
         <div class="drawer-section-title">Top Retailers Buying This Brand</div>
         <div class="leaderboard-list">
-          ${(b.top_buyers || []).map(byr => `
-            <div class="leaderboard-item" style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);">
-              <span class="lb-name">${AppUtils.escapeHtml(byr.name)}</span>
-              <span class="lb-cases">${AppUtils.formatNumber(byr.cases)} cs (${AppUtils.formatCurrencyINR(byr.mrp, true)})</span>
+          ${(b.top_buyers || []).length === 0 ? `
+            <div style="padding:0.75rem;color:var(--text-muted);font-size:0.8rem;">No direct buyer records in this period.</div>
+          ` : (b.top_buyers || []).map(byr => `
+            <div class="leaderboard-item brand-drawer-buyer-row" data-action="inspect-party-from-drawer" data-party="${AppUtils.escapeHtml(byr.name)}" style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;padding:7px 6px;border-bottom:1px solid var(--border-hairline);cursor:pointer;border-radius:6px;">
+              <span class="lb-name" style="font-weight:600;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;">${AppUtils.escapeHtml(byr.name)}</span>
+              <span class="lb-cases num-tabular" style="white-space:nowrap;flex-shrink:0;">
+                <strong>${AppUtils.formatNumber(byr.cases)} cs</strong>
+                <span style="color:var(--accent-amber);margin-left:4px;">(${AppUtils.formatCurrencyINR(byr.mrp, true)})</span>
+              </span>
             </div>
           `).join('')}
         </div>
@@ -1504,6 +1706,9 @@
             text += `-----------------------------------------\n`;
             text += `📦 *Total Volume Bought:* *${AppUtils.formatNumber(p.dispatched_cases)} cs*\n`;
             text += `💰 *Turnover (MRP):* *${AppUtils.formatCurrencyINR(p.mrp)}*\n`;
+            const mOrd = (p.monthly_orders !== undefined && p.monthly_orders !== null) ? p.monthly_orders : (p.indent_count || 0);
+            const tOrd = (p.total_orders !== undefined && p.total_orders !== null) ? p.total_orders : mOrd;
+            text += `🧾 *Orders (${p.monthly_orders_label || 'This Month'}):* *${mOrd}* (${tOrd} total all-time)\n`;
             if (p.pending_cases > 0) {
               text += `⏳ *Pending in Bond:* *${AppUtils.formatNumber(p.pending_cases)} cs*\n`;
             }
@@ -1525,6 +1730,93 @@
             AppState.indentStatusTab = 'ALL';
           }
           window.switchWorkspace('indents');
+        } else if (action === 'inspect-party-from-drawer') {
+          const pName = target.dataset.party;
+          if (pName) window.inspectParty(pName);
+        } else if (action === 'copy-brand-summary') {
+          const b = AppState.drawerItem;
+          if (b && AppState.drawerType === 'brand') {
+            const h = (AppState.movementData && AppState.movementData.horizon) || {};
+            const winDays = b.rolling_window_days || 10;
+            const rollVel = b.rolling_velocity_10d !== undefined ? b.rolling_velocity_10d : b.velocity_per_day;
+            const deltaStr = (b.velocity_vs_avg_pct !== null && b.velocity_vs_avg_pct !== undefined)
+              ? ` (${b.velocity_vs_avg_pct > 0 ? '+' : ''}${b.velocity_vs_avg_pct}%)`
+              : '';
+            let text = `📊 *BORGOHAIN ENTERPRISES — BRAND BRIEF*\n`;
+            text += `🏷️ *Brand:* ${b.name} (${b.category})\n`;
+            text += `📅 *Period:* ${h.display_label || 'Current Period'}\n`;
+            text += `-----------------------------------------\n`;
+            text += `📦 *Dispatched:* *${AppUtils.formatNumber(b.dispatched_cases)} cs* (${AppUtils.formatCurrencyINR(b.total_mrp)})\n`;
+            if (b.pending_cases > 0) {
+              text += `⏳ *Pending in Bond:* *${AppUtils.formatNumber(b.pending_cases)} cs*\n`;
+            }
+            text += `📈 *${winDays}d Moving Avg:* *${AppUtils.formatNumber(rollVel, 1)} cs/d*${deltaStr}\n`;
+            const pEntries = Object.entries(b.pack_breakdown || {});
+            if (pEntries.length > 0) {
+              text += `\n*Pack-Size Bifurcation:*\n`;
+              pEntries.forEach(([sz, info]) => {
+                const pendPart = info.pending_cases > 0 ? ` (+${AppUtils.formatNumber(info.pending_cases)} pend)` : '';
+                text += `  • ${sz}: *${AppUtils.formatNumber(info.cases)} cs*${pendPart} — ${AppUtils.formatCurrencyINR(info.mrp, true)}\n`;
+              });
+            }
+            if (b.top_buyers && b.top_buyers.length > 0) {
+              text += `\n*Top Retailers:*\n`;
+              b.top_buyers.slice(0, 5).forEach((byr, idx) => {
+                text += `  ${idx + 1}. ${byr.name}: ${AppUtils.formatNumber(byr.cases)} cs\n`;
+              });
+            }
+            text += `-----------------------------------------\n`;
+            text += `_Generated via PermTrack Enterprise Terminal_`;
+            AppUtils.copyToClipboard(text, 'Brand brief copied to clipboard');
+          }
+        } else if (action === 'copy-truck-plate') {
+          AppUtils.copyToClipboard(target.dataset.val, 'Copied Truck Plate');
+        } else if (action === 'copy-truck-doc') {
+          AppUtils.copyToClipboard(target.dataset.val, `Copied ${target.dataset.label || 'Number'}`);
+        } else if (action === 'copy-truck-details') {
+          if (typeof WorkspaceTrucks !== 'undefined') {
+            WorkspaceTrucks.copyTruckDetails(target.dataset.truckId);
+          }
+        } else if (action === 'truck-drawer-incident') {
+          if (typeof WorkspaceTrucks !== 'undefined') {
+            WorkspaceTrucks.promptIncidentFromDrawer(target.dataset.truckId);
+          }
+        } else if (action === 'truck-drawer-status') {
+          if (typeof WorkspaceTrucks !== 'undefined') {
+            WorkspaceTrucks.applyStatusUpdateFromDrawer(target.dataset.truckId, target.dataset.status);
+          }
+        } else if (action === 'truck-toggle-doc-edit') {
+          if (typeof WorkspaceTrucks !== 'undefined') {
+            WorkspaceTrucks.toggleDocEditInDrawer(target.dataset.truckId);
+          }
+        } else if (action === 'truck-save-docs') {
+          if (typeof WorkspaceTrucks !== 'undefined') {
+            WorkspaceTrucks.saveDocsFromDrawer(target.dataset.truckId);
+          }
+        } else if (action === 'truck-tools-supplier') {
+          if (typeof WorkspaceTrucks !== 'undefined') {
+            AppState.truckSupplierFilter = target.dataset.supplier || '';
+            WorkspaceTrucks._displayLimit = 50;
+            window.openDrawer(false);
+            WorkspaceTrucks.render();
+          }
+        } else if (action === 'truck-tools-sort') {
+          if (typeof WorkspaceTrucks !== 'undefined') {
+            const [col, dir] = String(target.dataset.sort || 'priority:asc').split(':');
+            WorkspaceTrucks._sortCol = col || 'priority';
+            WorkspaceTrucks._sortDir = dir || 'asc';
+            window.openDrawer(false);
+            WorkspaceTrucks.render();
+          }
+        } else if (action === 'truck-tools-bulletin') {
+          window.openDrawer(false);
+          if (typeof WorkspaceTrucks !== 'undefined') WorkspaceTrucks.copyFleetSummary();
+        } else if (action === 'truck-tools-csv') {
+          window.openDrawer(false);
+          if (typeof WorkspaceTrucks !== 'undefined') WorkspaceTrucks.exportFleetCSV();
+        } else if (action === 'truck-tools-sync') {
+          window.openDrawer(false);
+          if (typeof WorkspaceTrucks !== 'undefined') WorkspaceTrucks.refreshFleet();
         }
       });
     }
@@ -1577,7 +1869,28 @@
         window.closeSyncModal();
         window.closeShortcutsModal();
         window.closeExportDropdown();
+        if (typeof WorkspaceGodown !== 'undefined' && WorkspaceGodown.closeNoteModal) {
+          WorkspaceGodown.closeNoteModal();
+        }
+        if (typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks.closeIncidentModal) {
+          WorkspaceTrucks.closeIncidentModal();
+        }
       }
     });
+
+    // Passive Back-to-Top button visibility toggle
+    const scrollTopBtn = document.getElementById('scroll-top-btn');
+    if (scrollTopBtn) {
+      let scrollTicking = false;
+      window.addEventListener('scroll', () => {
+        if (!scrollTicking) {
+          scrollTicking = true;
+          requestAnimationFrame(() => {
+            scrollTopBtn.classList.toggle('visible', window.scrollY > 360);
+            scrollTicking = false;
+          });
+        }
+      }, { passive: true });
+    }
   }
 })();

@@ -857,6 +857,29 @@ def brand_similarity_match(name1, size1, name2, size2):
             return True
     return False
 
+def _infer_modal_category_and_proof(product_name, existing_cat, size_ml):
+    """
+    Infers Excise Category and LPL/BL proof ratio when recovering an approved SKU
+    from the Transport Permit / Transit Pass modal (which lacks Form-34 category/LPL columns).
+    """
+    p_up = str(product_name or "").upper()
+    c_up = str(existing_cat or "").upper().strip()
+    sz_clean = str(size_ml or "").strip()
+    is_white_rhino_beer = "WHITE RHINO" in p_up
+    is_cs = (
+        "COUNTRY" in c_up
+        or c_up == "CS"
+        or "MASTI" in p_up
+        or ("RHINO" in p_up and not is_white_rhino_beer)
+        or sz_clean in ("600", "300")
+    )
+    if is_cs:
+        return (existing_cat or "Country Spirit"), 0.40
+    if "BEER" in p_up or "BEER" in c_up or is_white_rhino_beer:
+        return (existing_cat or "Beer"), 0.75
+    return (existing_cat or "IMFL"), 0.75
+
+
 def merge_brand_data(f34_lines, modal_lines):
     """
     Bidirectional merge of official Form-34 brand lines (Vehicle, Licensee, BL, LPL, Pack Size, Category)
@@ -933,10 +956,13 @@ def merge_brand_data(f34_lines, modal_lines):
                 except:
                     bl = 0.0
                     
-                m_copy["Category"] = m_copy.get("Category") or ("Beer" if "BEER" in m_copy.get("Product Name", "").upper() else "IMFL")
+                inferred_cat, lpl_ratio = _infer_modal_category_and_proof(
+                    m_copy.get("Product Name", ""), m_copy.get("Category", ""), size_ml
+                )
+                m_copy["Category"] = inferred_cat
                 m_copy["Pack Size"] = m_copy.get("Pack Size") or f"{size_ml}/{b_per_cs}"
                 m_copy["Bulk Litres"] = bl
-                m_copy["LPL"] = bl * 0.75
+                m_copy["LPL"] = round(bl * lpl_ratio, 2)
                 merged_lines.append(m_copy)
             
     return merged_lines
@@ -984,7 +1010,9 @@ def recheck_permit_from_portal(driver, wait, indent_num, cols, brand_lines, offi
                             vol_ml = int(re.sub(r'[^0-9]', '', str(size_ml)))
                             bl = (tot_bottles * vol_ml) / 1000.0
                         except: bl = 0.0
-                        cat = extra.get("Category", "Beer" if "BEER" in extra.get("Product Name", "").upper() else "IMFL")
+                        cat, lpl_ratio = _infer_modal_category_and_proof(
+                            extra.get("Product Name", ""), extra.get("Category", ""), size_ml
+                        )
                         print(f"   ✅ [Recheck Col 2] Recovered missing SKU from Transport Permit: {extra['Product Name']} ({cs} cs, {raw_size})")
                         brand_lines.append({
                             "Product Name": extra["Product Name"],
@@ -994,7 +1022,7 @@ def recheck_permit_from_portal(driver, wait, indent_num, cols, brand_lines, offi
                             "Cases": cs,
                             "Bottles": b,
                             "Bulk Litres": bl,
-                            "LPL": bl * 0.75,
+                            "LPL": round(bl * lpl_ratio, 2),
                             "Total MRP": extra.get("Total MRP", 0.0),
                             "is_rechecked": True
                         })
@@ -1024,7 +1052,9 @@ def recheck_permit_from_portal(driver, wait, indent_num, cols, brand_lines, offi
                                 vol_ml = int(re.sub(r'[^0-9]', '', str(size_ml)))
                                 bl = (tot_bottles * vol_ml) / 1000.0
                             except: bl = 0.0
-                            cat = extra.get("Category", "Beer" if "BEER" in extra.get("Product Name", "").upper() else "IMFL")
+                            cat, lpl_ratio = _infer_modal_category_and_proof(
+                                extra.get("Product Name", ""), extra.get("Category", ""), size_ml
+                            )
                             print(f"   ✅ [Recheck Col 3] Recovered missing SKU from Transit Pass: {extra['Product Name']} ({cs} cs)")
                             brand_lines.append({
                                 "Product Name": extra["Product Name"],
@@ -1034,7 +1064,7 @@ def recheck_permit_from_portal(driver, wait, indent_num, cols, brand_lines, offi
                                 "Cases": cs,
                                 "Bottles": b,
                                 "Bulk Litres": bl,
-                                "LPL": bl * 0.75,
+                                "LPL": round(bl * lpl_ratio, 2),
                                 "Total MRP": extra.get("Total MRP", 0.0),
                                 "is_rechecked": True
                             })

@@ -94,6 +94,31 @@ def get_data_dir():
 
 _TRUCK_CACHE = None
 _TRUCK_CACHE_TIME = 0.0
+_TRUCK_FRESH_TTL = 90.0
+_TRUCK_STALE_TTL = 3600.0
+_TRUCK_BG_REFRESHING = False
+_TRUCK_BG_LOCK = threading.Lock()
+
+def _trigger_bg_truck_refresh():
+    """Spawns a single deduplicated background refresh thread for Stale-While-Revalidate."""
+    global _TRUCK_BG_REFRESHING
+    with _TRUCK_BG_LOCK:
+        if _TRUCK_BG_REFRESHING:
+            return
+        _TRUCK_BG_REFRESHING = True
+
+    def _worker():
+        global _TRUCK_BG_REFRESHING
+        try:
+            fetch_truck_endorsements(force=True)
+        except Exception as e:
+            print(f"⚠️ Background truck refresh failed: {e}")
+        finally:
+            with _TRUCK_BG_LOCK:
+                _TRUCK_BG_REFRESHING = False
+
+    t = threading.Thread(target=_worker, daemon=True, name="trucks-swr-refresh")
+    t.start()
 
 def classify_truck_category(supplier: str, liquor_types: str, bifurcation: str, sheet_name: str) -> str:
     """Classifies a truck endorsement as CS, BEER, or IMFL."""
@@ -133,23 +158,34 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
     """
     Fetches all truck endorsements from 'Truck Endorsements' (IMFL/Beer)
     and 'Country Spirit Endorsements' (CS).
-    Returns cached data within 60s unless force=True.
+    Uses Stale-While-Revalidate:
+    - Fresh (<90s): instant return from memory or disk cache.
+    - Stale (90s..3600s): instant return + single background refresh thread.
+    - Force=True or expired/missing: synchronous Google Sheets batch fetch.
     """
     global _TRUCK_CACHE, _TRUCK_CACHE_TIME
     now = time.time()
     cache_file = os.path.join(get_data_dir(), "truck_endorsements_cache.json")
 
-    if not force and _TRUCK_CACHE is not None and (now - _TRUCK_CACHE_TIME < 60):
-        return _TRUCK_CACHE
+    if not force and _TRUCK_CACHE is not None:
+        age = now - _TRUCK_CACHE_TIME
+        if age < _TRUCK_FRESH_TTL:
+            return _TRUCK_CACHE
+        if age < _TRUCK_STALE_TTL:
+            _trigger_bg_truck_refresh()
+            return _TRUCK_CACHE
 
     if not force and os.path.exists(cache_file):
         try:
             mtime = os.path.getmtime(cache_file)
-            if now - mtime < 60:
+            file_age = now - mtime
+            if file_age < _TRUCK_STALE_TTL:
                 with open(cache_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 _TRUCK_CACHE = data
-                _TRUCK_CACHE_TIME = now
+                _TRUCK_CACHE_TIME = mtime
+                if file_age >= _TRUCK_FRESH_TTL:
+                    _trigger_bg_truck_refresh()
                 return data
         except Exception:
             pass
@@ -159,12 +195,42 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
 
     trucks = []
     warnings = []
+    imfl_vals = None
+    cs_vals = None
+
+    # Single roundtrip batch fetch for both sheets (A:M covers PermitNumber/PassNumber cols too)
+    try:
+        batch_res = sh.values_batch_get([
+            f"'{IMFL_SHEET_NAME}'!A:M",
+            f"'{CS_SHEET_NAME}'!A:M"
+        ])
+        ranges = batch_res.get("valueRanges", [])
+        if len(ranges) >= 1:
+            imfl_vals = ranges[0].get("values", [])
+        if len(ranges) >= 2:
+            cs_vals = ranges[1].get("values", [])
+    except Exception:
+        imfl_vals = None
+        cs_vals = None
+
+    def _detect_doc_cols(header_row):
+        permit_idx, pass_idx = 9, 10
+        if header_row:
+            for i, h in enumerate(header_row):
+                norm = re.sub(r'[^a-z0-9]', '', str(h).lower())
+                if norm in ("permitnumber", "permitno", "permit", "importpermit", "importpermitno"):
+                    permit_idx = i
+                elif norm in ("passnumber", "passno", "pass", "transitpass", "transportpass", "transportpassno"):
+                    pass_idx = i
+        return permit_idx, pass_idx
     
     # 1. Fetch IMFL & Beer Endorsements
     try:
-        ws_imfl = sh.worksheet(IMFL_SHEET_NAME)
-        imfl_vals = ws_imfl.get_all_values()
+        if imfl_vals is None:
+            ws_imfl = sh.worksheet(IMFL_SHEET_NAME)
+            imfl_vals = ws_imfl.get_all_values()
         if len(imfl_vals) > 1:
+            imfl_permit_idx, imfl_pass_idx = _detect_doc_cols(imfl_vals[0])
             for idx, r in enumerate(imfl_vals[1:], 2):
                 if not r or not any(r):
                     continue
@@ -177,6 +243,8 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
                 date_arr = r[6].strip() if len(r) > 6 else ""
                 date_comp = r[7].strip() if len(r) > 7 else ""
                 bifurcation = r[8].strip() if len(r) > 8 else ""
+                permit_no = r[imfl_permit_idx].strip() if len(r) > imfl_permit_idx else ""
+                pass_no = r[imfl_pass_idx].strip() if len(r) > imfl_pass_idx else ""
 
                 if not truck_no or not date_end:
                     continue
@@ -214,6 +282,8 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
                     "date_arrived": date_arr,
                     "date_completed": date_comp,
                     "bifurcation": bifurcation,
+                    "permit_number": permit_no,
+                    "pass_number": pass_no,
                     "is_incident": is_incident,
                     "incident_note": incident_note
                 })
@@ -223,9 +293,11 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
 
     # 2. Fetch Country Spirit Endorsements
     try:
-        ws_cs = sh.worksheet(CS_SHEET_NAME)
-        cs_vals = ws_cs.get_all_values()
+        if cs_vals is None:
+            ws_cs = sh.worksheet(CS_SHEET_NAME)
+            cs_vals = ws_cs.get_all_values()
         if len(cs_vals) > 1:
+            cs_permit_idx, cs_pass_idx = _detect_doc_cols(cs_vals[0])
             for idx, r in enumerate(cs_vals[1:], 2):
                 if not r or not any(r):
                     continue
@@ -238,6 +310,8 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
                 date_arr = r[6].strip() if len(r) > 6 else ""
                 date_comp = r[7].strip() if len(r) > 7 else ""
                 bifurcation = r[8].strip() if len(r) > 8 else ""
+                permit_no = r[cs_permit_idx].strip() if len(r) > cs_permit_idx else ""
+                pass_no = r[cs_pass_idx].strip() if len(r) > cs_pass_idx else ""
 
                 if not truck_no or not date_end:
                     continue
@@ -271,6 +345,8 @@ def _fetch_truck_endorsements_unlocked(force: bool = False) -> Dict[str, Any]:
                     "date_arrived": date_arr,
                     "date_completed": date_comp,
                     "bifurcation": bifurcation,
+                    "permit_number": permit_no,
+                    "pass_number": pass_no,
                     "is_incident": is_incident,
                     "incident_note": incident_note
                 })
@@ -369,7 +445,9 @@ def update_truck_status(
     date_completed: Optional[str] = None,
     incident_note: Optional[str] = None,
     row_index: Optional[int] = None,
-    supplier: Optional[str] = None
+    supplier: Optional[str] = None,
+    permit_number: Optional[str] = None,
+    pass_number: Optional[str] = None
 ) -> Dict[str, Any]:
     with _SHEETS_LOCK:
         return _update_truck_status_unlocked(
@@ -381,7 +459,9 @@ def update_truck_status(
             date_completed=date_completed,
             incident_note=incident_note,
             row_index=row_index,
-            supplier=supplier
+            supplier=supplier,
+            permit_number=permit_number,
+            pass_number=pass_number
         )
 
 def _update_truck_status_unlocked(
@@ -393,7 +473,9 @@ def _update_truck_status_unlocked(
     date_completed: Optional[str] = None,
     incident_note: Optional[str] = None,
     row_index: Optional[int] = None,
-    supplier: Optional[str] = None
+    supplier: Optional[str] = None,
+    permit_number: Optional[str] = None,
+    pass_number: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Updates truck status in Google Sheet with 1-tap workflow:
@@ -472,27 +554,62 @@ def _update_truck_status_unlocked(
         gspread.Cell(target_row, 7, final_arrived),
         gspread.Cell(target_row, 8, final_completed)
     ]
+
+    # Detect or assign PermitNumber (Col 10 / J) and PassNumber (Col 11 / K)
+    header_row = all_vals[0] if all_vals else []
+    permit_col = 10
+    pass_col = 11
+    has_permit_hdr = False
+    has_pass_hdr = False
+    for i, h in enumerate(header_row):
+        norm = re.sub(r'[^a-z0-9]', '', str(h).lower())
+        if norm in ("permitnumber", "permitno", "permit", "importpermit", "importpermitno"):
+            permit_col = i + 1
+            has_permit_hdr = True
+        elif norm in ("passnumber", "passno", "pass", "transitpass", "transportpass", "transportpassno"):
+            pass_col = i + 1
+            has_pass_hdr = True
+
+    if permit_number is not None:
+        if not has_permit_hdr:
+            cells.append(gspread.Cell(1, permit_col, "PermitNumber"))
+        cells.append(gspread.Cell(target_row, permit_col, str(permit_number).strip()))
+
+    if pass_number is not None:
+        if not has_pass_hdr:
+            cells.append(gspread.Cell(1, pass_col, "PassNumber"))
+        cells.append(gspread.Cell(target_row, pass_col, str(pass_number).strip()))
+
     ws.update_cells(cells, value_input_option="USER_ENTERED")
 
-    # Color mapping
-    color_map = {
-        "unloading": {"red": 1.0, "green": 0.949, "blue": 0.8},     # Soft Yellow #FFF2CC
-        "not opened": {"red": 0.957, "green": 0.8, "blue": 0.8},    # Soft Red #F4CCCC
-        "not arrived": {"red": 0.851, "green": 0.851, "blue": 0.851}, # Soft Grey #D9D9D9
-        "completed": {"red": 0.851, "green": 0.918, "blue": 0.827}    # Soft Green #D9EAD3
-    }
-    bg_color = color_map.get(status_lower)
-    if bg_color:
-        try:
-            ws.format(f"A{target_row}:I{target_row}", {"backgroundColor": bg_color})
-        except Exception as e_color:
-            print(f"⚠️ Color format warning: {e_color}")
+    max_col_idx = max(9, len(header_row), permit_col if (has_permit_hdr or permit_number is not None) else 9, pass_col if (has_pass_hdr or pass_number is not None) else 9)
 
-    # Auto-sort sheet range A2:I<total> by Status (Col 6 Z-A gives Unloading -> Not Opened -> Not Arrived -> Completed)
+    # Clear any static backgroundColor so Google Sheets Conditional Formatting drives row colors dynamically
+    try:
+        sh.batch_update({
+            "requests": [{
+                "repeatCell": {
+                    "range": {
+                        "sheetId": ws.id,
+                        "startRowIndex": target_row - 1,
+                        "endRowIndex": target_row,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": max_col_idx
+                    },
+                    "cell": {"userEnteredFormat": {}},
+                    "fields": "userEnteredFormat.backgroundColor"
+                }
+            }]
+        })
+    except Exception as e_color:
+        print(f"⚠️ Color clear warning: {e_color}")
+
+    # Auto-sort sheet range A2:<end_col><total> by Status Z-A, DateArrived Z-A, DateofEndorsement Z-A
     try:
         num_rows = len(all_vals)
         if num_rows > 2:
-            ws.sort((6, 'des'), range=f"A2:I{num_rows}")
+            end_col_letter = gspread.utils.rowcol_to_a1(1, max_col_idx).rstrip("0123456789")
+            ws.sort((6, 'des'), (7, 'des'), (1, 'des'), range=f"A2:{end_col_letter}{num_rows}")
     except Exception as e_sort:
         print(f"⚠️ Auto-sort warning: {e_sort}")
 
@@ -501,167 +618,7 @@ def _update_truck_status_unlocked(
     _TRUCK_CACHE_TIME = 0.0
     return fetch_truck_endorsements(force=True)
 
-def sync_sales_sheet_from_permtrack() -> Dict[str, Any]:
-    """
-    Computes verified daily completed sales (Total, IMFL, Beer, CS) from PermTrack
-    and synchronizes them into the 'Sales' tab of 'Liqour Stock Data'.
-    Fixes truncated monthly SUM formulas and backfills missing category columns.
-    """
-    config_dir = get_data_dir()
-    backup_files = glob.glob(os.path.join(config_dir, "backup_permits_*.json"))
-    backup_files = [f for f in backup_files if "latest.json" not in f]
-
-    by_date = {}
-    for filepath in backup_files:
-        basename = os.path.basename(filepath)
-        ts = basename.replace("backup_permits_", "").replace(".json", "")
-        date_key = ts.split("_")[0]
-        if not date_key.isdigit() or len(date_key) != 8 or date_key < "20260101":
-            continue
-        try:
-            mtime = os.path.getmtime(filepath)
-        except:
-            mtime = 0
-        if date_key not in by_date or ts > by_date[date_key].get("ts", "") or (ts == by_date[date_key].get("ts", "") and mtime > by_date[date_key]["mtime"]):
-            by_date[date_key] = {"filepath": filepath, "mtime": mtime, "ts": ts}
-
-    # Aggregate daily completed sales
-    daily_sales = {} # date_str ("1-Nov-2026") -> {total, imfl, beer, cs}
-
-    # Classification helper
-    beer_keywords = [
-        "BEER", "LAGER", "KINGFISHER", "TUBORG", "CARLSBERG", "BUDWEISER",
-        "HE MAN", "BIRA", "HEINEKEN", "FOSTER", "CORONA", "SIMBA", "HOEGAARDEN",
-        "BRO CODE", "SIX FIELDS", "CAN", "DRAUGHT", "PILSNER"
-    ]
-    spirit_keywords = ["WHISKY", "WHISKEY", "RUM", "VODKA", "GIN", "BRANDY", "SCOTCH", "WINE", "JAMESON"]
-
-    def get_rec_cat(item):
-        b = (item.get("Bond Type") or "").upper().strip()
-        c = (item.get("Category") or "").upper().strip()
-        p = (item.get("Product Name") or "").upper().strip()
-        if b == "CS" or "COUNTRY" in c or "MASTI" in p or "CS " in p or "RHINO" in p or "VERIFIED DISPATCH BALANCE" in p:
-            return "CS"
-        if any(re.search(r'\b' + sk + r'\b', p) for sk in spirit_keywords) or any(re.search(r'\b' + sk + r'\b', c) for sk in spirit_keywords):
-            return "IMFL"
-        if "BEER" in p or "BEER" in c or any(k in c or k in p for k in beer_keywords):
-            return "BEER"
-        return "IMFL"
-
-    for dk, finfo in by_date.items():
-        try:
-            with open(finfo["filepath"], "r", encoding="utf-8") as f:
-                recs = json.load(f) or []
-            
-            y, m, d = int(dk[:4]), int(dk[4:6]), int(dk[6:8])
-            dt = datetime(y, m, d)
-            month_abbr = dt.strftime("%b")
-            formatted_date = f"{d}-{month_abbr}-{y}" # e.g. 1-Nov-2026
-            
-            tot_cases = 0.0
-            imfl_cases = 0.0
-            beer_cases = 0.0
-            cs_cases = 0.0
-
-            for r in recs:
-                st = str(r.get("Status") or "").strip().upper()
-                tp = str(r.get("Transit Pass") or "").strip().upper()
-                if st != "COMPLETED" or not tp.startswith("TP"):
-                    continue
-                pname = str(r.get("Product Name") or "").upper()
-                if "VERIFIED DISPATCH BALANCE" in pname:
-                    continue
-
-                c = float(r.get("Cases") or 0.0)
-                cat = get_rec_cat(r)
-                tot_cases += c
-                if cat == "CS":
-                    cs_cases += c
-                elif cat == "BEER":
-                    beer_cases += c
-                else:
-                    imfl_cases += c
-
-            if tot_cases > 0:
-                daily_sales[formatted_date] = {
-                    "total": round(tot_cases, 2),
-                    "imfl": round(imfl_cases, 2),
-                    "beer": round(beer_cases, 2),
-                    "cs": round(cs_cases, 2),
-                    "date_key": dk
-                }
-        except Exception as e:
-            print(f"⚠️ Error processing {dk} for sales sync: {e}")
-
-    # Now open Sales sheet in Google Sheets
-    gc = get_gspread_client()
-    sh = gc.open(SPREADSHEET_NAME)
-    ws_sales = sh.worksheet(SALES_SHEET_NAME)
-    vals = ws_sales.get_all_values()
-    formulas = ws_sales.get_all_values(value_render_option="FORMULA")
-
-    cells_to_update = []
-    synced_dates = []
-
-    # Map dates to row index
-    for idx, r in enumerate(vals, 1):
-        if not r or not r[0]:
-            continue
-        date_str = r[0].strip()
-        
-        # Check if date matches a known operating date
-        if date_str in daily_sales:
-            ds = daily_sales[date_str]
-            # Col C: Total Cases Sold (Col 3)
-            # Col D: Total IMFL (Col 4)
-            # Col E: Total Beer (Col 5)
-            # Col F: Total CS (Col 6)
-            cells_to_update.append(gspread.Cell(idx, 3, ds["total"]))
-            cells_to_update.append(gspread.Cell(idx, 4, ds["imfl"]))
-            cells_to_update.append(gspread.Cell(idx, 5, ds["beer"]))
-            cells_to_update.append(gspread.Cell(idx, 6, ds["cs"]))
-            synced_dates.append(date_str)
-
-        # Fix "Janaury" typo
-        if date_str.lower() == "janaury":
-            cells_to_update.append(gspread.Cell(idx, 1, "January"))
-
-        # Fix truncated Monthly SUM formulas
-        if len(r) > 1 and r[1].strip().lower() == "total":
-            # Find the starting row of this month block
-            start_row = idx - 1
-            while start_row > 1 and vals[start_row - 1][0] and (len(vals[start_row - 1]) <= 1 or vals[start_row - 1][1] not in ("Total", "Day", "")):
-                start_row -= 1
-            start_row += 1
-            end_row = idx - 1
-            
-            if start_row <= end_row:
-                correct_c_formula = f"=SUM(C{start_row}:C{end_row})"
-                correct_d_formula = f"=SUM(D{start_row}:D{end_row})"
-                correct_e_formula = f"=SUM(E{start_row}:E{end_row})"
-                correct_f_formula = f"=SUM(F{start_row}:F{end_row})"
-
-                cells_to_update.append(gspread.Cell(idx, 3, correct_c_formula))
-                cells_to_update.append(gspread.Cell(idx, 4, correct_d_formula))
-                cells_to_update.append(gspread.Cell(idx, 5, correct_e_formula))
-                cells_to_update.append(gspread.Cell(idx, 6, correct_f_formula))
-
-    if cells_to_update:
-        print(f"📊 Pushing {len(cells_to_update)} updates to 'Sales' worksheet...")
-        ws_sales.update_cells(cells_to_update, value_input_option="USER_ENTERED")
-        print(f"✅ Successfully synced {len(synced_dates)} dates and fixed monthly formulas in 'Sales'.")
-
-    return {
-        "status": "success",
-        "synced_dates_count": len(synced_dates),
-        "synced_dates": synced_dates,
-        "total_cells_updated": len(cells_to_update)
-    }
-
 if __name__ == "__main__":
     print("Testing sheets_sync.py...")
     res = fetch_truck_endorsements(force=True)
     print(f"Fetched {len(res['trucks'])} trucks. KPIs: {res['kpis']}")
-    print("\nTesting Sales sync...")
-    sales_res = sync_sales_sheet_from_permtrack()
-    print("Sales sync result:", sales_res)

@@ -10,7 +10,9 @@ const WorkspaceGodown = {
 
     const data = AppState.movementData;
     if (!data) {
-      container.innerHTML = `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Godown Audit...</div>`;
+      container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+        ? AppComponents.renderSkeleton('table')
+        : `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Godown Audit...</div>`;
       return;
     }
 
@@ -22,10 +24,14 @@ const WorkspaceGodown = {
       </div>
     ` : '';
 
+    const noteIconSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
+    const infoIconSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
+
     // Category notice when active categoryFilter is not ALL
     const catNotice = AppState.categoryFilter !== 'ALL' ? `
-      <div class="godown-category-notice" style="display:flex;align-items:center;gap:8px;padding:0.6rem 1rem;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.25);border-radius:var(--radius-sm);margin-bottom:1rem;font-size:0.8rem;color:#60a5fa;">
-        <span>ℹ️ Category filter <strong>${AppState.categoryFilter}</strong> active: Portal breakdown shows ${AppState.categoryFilter} column volume, while Physical Godown is recorded as the total gate count across all categories.</span>
+      <div class="godown-category-notice" style="display:flex;align-items:center;gap:8px;padding:0.6rem 0.9rem;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.25);border-radius:var(--radius-sm);margin-bottom:0.85rem;font-size:0.8rem;color:#60a5fa;">
+        ${infoIconSvg}
+        <span>Category filter <strong>${AppState.categoryFilter}</strong> active: Portal breakdown shows ${AppState.categoryFilter} column volume, while Physical Godown is recorded as the total gate count across all categories.</span>
       </div>
     ` : '';
 
@@ -152,9 +158,7 @@ const WorkspaceGodown = {
     // 3. Mobile Cards View (< 768px)
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${displayedSeries.length === 0 ? `
-          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No calendar days matching filter</div>
-        ` : displayedSeries.map((d, idx) => {
+        ${displayedSeries.length === 0 ? AppComponents.renderEmptyState('No calendar days match your filter', 'Try selecting a different period or clearing the filter.', false) : displayedSeries.map((d, idx) => {
           const varBadge = renderVarianceBadge(d.difference);
           const initVal = (d.godown_cases !== null && d.godown_cases !== undefined) ? String(d.godown_cases) : '';
           const metaStr = (d.updated_by || d.updated_at)
@@ -194,40 +198,43 @@ const WorkspaceGodown = {
                 </div>
               </div>
 
-              <!-- Physical Godown Input & Match Row -->
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;padding-top:0.6rem;border-top:1px solid var(--border-hairline);">
-                <div style="display:flex;align-items:center;gap:0.4rem;flex:1;flex-wrap:wrap;">
-                  <span style="font-size:0.75rem;color:var(--text-muted);text-transform:uppercase;">Physical:</span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    id="godown-mobile-input-${d.date_key}"
-                    data-date-key="${d.date_key}"
-                    data-last-saved="${initVal}"
-                    class="godown-input-cell"
-                    style="max-width:105px;"
-                    value="${initVal}"
-                    placeholder="0.00"
-                    onkeydown="WorkspaceGodown.handleInputKeydown(event, '${d.date_key}', ${idx}, true)"
-                    onblur="WorkspaceGodown.saveInput('${d.date_key}', this, true)"
-                  />
-                  <button class="action-btn" style="padding:4px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.matchSingleDay('${d.date_key}', ${d.cases})" title="Match to Portal Dispatched">
-                    Match
-                  </button>
-                  <button class="action-btn" style="padding:4px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="Audit Note">
-                    📝
-                  </button>
-                  <button class="action-btn" style="padding:4px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.clearDay('${d.date_key}')" title="Clear Physical Count">
-                    ✕
-                  </button>
+              <!-- Physical Godown Input & Match Row (Clean 2-Row Mobile Tray) -->
+              <div class="godown-mobile-entry-tray">
+                <div class="godown-mobile-entry-top">
+                  <label class="godown-mobile-input-wrap" for="godown-mobile-input-${d.date_key}">
+                    <span class="godown-mobile-input-lbl">Physical</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      id="godown-mobile-input-${d.date_key}"
+                      data-date-key="${d.date_key}"
+                      data-last-saved="${initVal}"
+                      class="godown-input-cell"
+                      value="${initVal}"
+                      placeholder="0.00"
+                      onkeydown="WorkspaceGodown.handleInputKeydown(event, '${d.date_key}', ${idx}, true)"
+                      onblur="WorkspaceGodown.saveInput('${d.date_key}', this, true)"
+                    />
+                  </label>
+                  <div id="godown-mobile-variance-${d.date_key}" class="godown-mobile-var-slot">
+                    ${varBadge}
+                  </div>
                 </div>
-                <div id="godown-mobile-variance-${d.date_key}">
-                  ${varBadge}
+                <div class="godown-mobile-entry-actions">
+                  <button type="button" class="action-btn godown-mob-act-btn" onclick="WorkspaceGodown.matchSingleDay('${d.date_key}', ${d.cases})" title="Match to Portal Dispatched">
+                    Match Portal
+                  </button>
+                  <button type="button" class="action-btn godown-mob-act-btn" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="Audit Note" aria-label="Audit Note">
+                    ${noteIconSvg}<span>Note</span>
+                  </button>
+                  <button type="button" class="action-btn godown-mob-act-btn godown-mob-clear" onclick="WorkspaceGodown.clearDay('${d.date_key}')" title="Clear Physical Count" aria-label="Clear Physical Count">
+                    Clear
+                  </button>
                 </div>
               </div>
-              <div id="godown-mobile-note-${d.date_key}" style="margin-top:4px;">
-                ${d.note ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="${AppUtils.escapeHtml(d.note)}">📝 ${AppUtils.escapeHtml(d.note)}</span>` : ''}
+              <div id="godown-mobile-note-${d.date_key}" style="margin-top:6px;">
+                ${d.note ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="${AppUtils.escapeHtml(d.note)}">${noteIconSvg}<span>${AppUtils.escapeHtml(d.note)}</span></span>` : ''}
               </div>
             </div>
           `;
@@ -256,7 +263,7 @@ const WorkspaceGodown = {
             </thead>
             <tbody>
               ${displayedSeries.length === 0 ? `
-                <tr><td colspan="10" style="text-align:center;padding:3rem;color:var(--text-muted);">No calendar days matching filter</td></tr>
+                <tr><td colspan="10" style="padding:0;">${AppComponents.renderEmptyState('No calendar days match your filter', 'Try selecting a different period or clearing the filter.', false)}</td></tr>
               ` : displayedSeries.map((d, idx) => {
                 const varBadge = renderVarianceBadge(d.difference);
                 const initVal = (d.godown_cases !== null && d.godown_cases !== undefined) ? String(d.godown_cases) : '';
@@ -270,7 +277,7 @@ const WorkspaceGodown = {
                       <div style="font-weight:700;">${AppUtils.escapeHtml(d.date_str)}</div>
                       ${metaStr}
                       <div id="godown-note-${d.date_key}">
-                        ${d.note ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="${AppUtils.escapeHtml(d.note)}">📝 ${AppUtils.escapeHtml(d.note)}</span>` : ''}
+                        ${d.note ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="${AppUtils.escapeHtml(d.note)}">${noteIconSvg}<span>${AppUtils.escapeHtml(d.note)}</span></span>` : ''}
                       </div>
                     </td>
                     <td style="color:var(--text-secondary);">${AppUtils.escapeHtml(d.day)}</td>
@@ -307,8 +314,8 @@ const WorkspaceGodown = {
                         <button class="action-btn" style="padding:3px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.matchSingleDay('${d.date_key}', ${d.cases})" title="Match to Portal Dispatched">
                           Match
                         </button>
-                        <button class="action-btn" style="padding:3px 6px;font-size:0.75rem;" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="Audit Note">
-                          📝
+                        <button type="button" class="action-btn" style="padding:3px 7px;font-size:0.75rem;" onclick="WorkspaceGodown.openNoteModal('${d.date_key}')" title="Audit Note" aria-label="Audit Note">
+                          ${noteIconSvg}
                         </button>
                         <button class="action-btn" style="padding:3px 6px;font-size:0.75rem;" onclick="WorkspaceGodown.clearDay('${d.date_key}')" title="Clear Physical Count">
                           ✕
@@ -479,8 +486,9 @@ const WorkspaceGodown = {
       mMeta.style.display = metaStr ? 'block' : 'none';
     }
 
+    const noteIconSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
     const noteBadgeHTML = row.note
-      ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${dateKey}')" title="${AppUtils.escapeHtml(row.note)}">📝 ${AppUtils.escapeHtml(row.note)}</span>`
+      ? `<span class="godown-note-badge" onclick="WorkspaceGodown.openNoteModal('${dateKey}')" title="${AppUtils.escapeHtml(row.note)}">${noteIconSvg}<span>${AppUtils.escapeHtml(row.note)}</span></span>`
       : '';
 
     const dNote = document.getElementById(`godown-note-${dateKey}`);

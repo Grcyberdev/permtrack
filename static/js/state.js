@@ -57,6 +57,7 @@ const AppState = {
   trucksData: null,
   isLoadingTrucks: false,
   truckSearchQuery: '',
+  truckSupplierFilter: '',
   truckCategoryFilter: 'ALL', // 'ALL' | 'BEER' | 'IMFL' | 'CS'
   truckStatusTab: 'ACTIVE'        // 'ACTIVE' | 'UNLOADING' | 'NOT OPENED' | 'NOT ARRIVED' | 'INCIDENTS' | 'COMPLETED' | 'ALL'
 };

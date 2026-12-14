@@ -4,21 +4,26 @@
  */
 const AppUtils = {
   /**
-   * Bottle-to-case conversion strictly preserving existing thresholds:
-   * 1. Slash notation (e.g. "200/24" -> 24)
-   * 2. ml volume: >=600 -> 12, >=200 -> 24, >=180 -> 48, <180 -> 96
+   * Bottle-to-case conversion strictly preserving Assam excise rules:
+   * 1. Slash notation (e.g. "200/24" -> 24, "600/20" -> 20; canonicalizes synthetic CS "600/12" -> 20, "300/24" -> 40)
+   * 2. ml volume: 600 -> 20 (CS), 300 -> 40 (CS), >600 -> 12, >=200 -> 24, >=180 -> 48, <180 -> 96
    */
   getBottlesPerCase(sizeVal, packSize) {
     const raw = String(packSize || sizeVal || '').trim();
     if (raw.includes('/')) {
       const parts = raw.split('/');
-      const denom = parseInt(parts[1], 10);
+      const vol = parseInt((parts[0].match(/\d+/) || [])[0], 10);
+      const denom = parseInt((parts[1].match(/\d+/) || [])[0], 10);
+      if (vol === 600 && denom === 12) return 20;
+      if (vol === 300 && denom === 24) return 40;
       if (!isNaN(denom) && denom > 0) return denom;
     }
     const numMatch = raw.match(/\d+/);
     if (!numMatch) return 12;
     const ml = parseInt(numMatch[0], 10);
-    if (ml >= 600) return 12;
+    if (ml === 600) return 20;
+    if (ml === 300) return 40;
+    if (ml > 600) return 12;
     if (ml >= 200) return 24;
     if (ml >= 180) return 48;
     return 96;
@@ -131,7 +136,7 @@ const AppUtils = {
       .replace(/'/g, '&#039;');
   },
 
-  showToast(message, type = 'success') {
+  showToast(message, type = 'success', options = null) {
     let container = document.getElementById('toast-container');
     if (!container) {
       container = document.createElement('div');
@@ -142,15 +147,38 @@ const AppUtils = {
     const toast = document.createElement('div');
     const toastType = type === 'error' ? 'danger' : type;
     toast.className = `toast toast-${toastType}`;
-    const icon = toastType === 'success' ? '✓' : (toastType === 'warning' ? '⚠️' : (toastType === 'info' ? 'ℹ️' : '❌'));
-    toast.innerHTML = `<span>${icon}</span><span>${this.escapeHtml(message)}</span>`;
+    toast.setAttribute('role', 'status');
+    toast.title = 'Click to dismiss';
+    const icon = toastType === 'success' ? '✓' : (toastType === 'warning' ? '!' : (toastType === 'info' ? 'i' : '✕'));
+
+    const actionHtml = (options && options.actionLabel)
+      ? `<button type="button" class="toast-action-btn">${this.escapeHtml(options.actionLabel)}</button>`
+      : '';
+    toast.innerHTML = `<span class="toast-icon-badge">${icon}</span><span class="toast-msg-text">${this.escapeHtml(message)}</span>${actionHtml}`;
     container.appendChild(toast);
-    setTimeout(() => {
-      toast.style.opacity = '0';
-      toast.style.transform = 'translateY(8px)';
-      toast.style.transition = 'all 0.2s ease';
-      setTimeout(() => toast.remove(), 250);
-    }, 3200);
+
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      toast.classList.add('toast-exit');
+      setTimeout(() => toast.remove(), 220);
+    };
+
+    if (options && typeof options.onAction === 'function') {
+      const actBtn = toast.querySelector('.toast-action-btn');
+      if (actBtn) {
+        actBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          dismiss();
+          options.onAction();
+        }, { once: true });
+      }
+    }
+
+    toast.addEventListener('click', dismiss, { once: true });
+    const duration = (options && options.duration) ? options.duration : (actionHtml ? 5200 : 3200);
+    setTimeout(dismiss, duration);
   },
 
   async copyToClipboard(text, successMsg = 'Copied to clipboard!') {

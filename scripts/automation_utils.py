@@ -162,8 +162,12 @@ def get_bottles_per_case(size_val, pack_size=None, *args, **kwargs):
     """
     Standard bottle-to-case pack size converter matching Assam excise rules.
     Extracts explicit packaging denominator from pack_size or size_val (e.g. '200/24' -> 24, '700/6' -> 6, '750/12' -> 12).
+    Canonicalizes known synthetic Country Spirit fallbacks ('600/12' -> 20, '300/24' -> 40) since Assam CS cases
+    are strictly 12.0 BL (600/20 and 300/40).
     Otherwise defaults to volume-based thresholds:
-    >= 600ml (650ml / 750ml / 1000ml) -> 12 b/cs
+    600ml (Country Spirit) -> 20 b/cs (12.0 BL)
+    300ml (Country Spirit) -> 40 b/cs (12.0 BL)
+    > 600ml (650ml / 700ml / 750ml / 1000ml) -> 12 b/cs
     >= 200ml (200ml / 275ml / 330ml / 375ml / 500ml) -> 24 b/cs
     >= 180ml (180ml nips) -> 48 b/cs
     < 180ml (60ml / 90ml pints/minis) -> 96 b/cs
@@ -175,9 +179,16 @@ def get_bottles_per_case(size_val, pack_size=None, *args, **kwargs):
             cand_str = str(candidate).strip()
             if "/" in cand_str:
                 parts = cand_str.split("/")
+                m_vol = re.findall(r'\d+', parts[0])
                 m = re.findall(r'\d+', parts[1])
                 if m:
                     denom = int(m[0])
+                    vol = int(m_vol[0]) if m_vol else 0
+                    # Canonicalize historical synthetic CS fallbacks (600/12 -> 20, 300/24 -> 40)
+                    if vol == 600 and denom == 12:
+                        return 20
+                    if vol == 300 and denom == 24:
+                        return 40
                     if denom > 0:
                         return denom
 
@@ -188,7 +199,11 @@ def get_bottles_per_case(size_val, pack_size=None, *args, **kwargs):
         return 12
     try:
         s = int(digits[0])
-        if s >= 600:
+        if s == 600:
+            return 20
+        if s == 300:
+            return 40
+        if s > 600:
             return 12
         if s >= 200:
             return 24

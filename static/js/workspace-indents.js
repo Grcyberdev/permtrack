@@ -211,7 +211,9 @@ const WorkspaceIndents = {
 
     const data = AppState.movementData;
     if (!data) {
-      container.innerHTML = `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Indents...</div>`;
+      container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+        ? AppComponents.renderSkeleton('table')
+        : `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Indents...</div>`;
       return;
     }
 
@@ -333,9 +335,7 @@ const WorkspaceIndents = {
     // Responsive Mobile Cards View (< 768px)
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${filtered.length === 0 ? `
-          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No indents match search or filter criteria</div>
-        ` : displayed.map(g => {
+        ${filtered.length === 0 ? AppComponents.renderEmptyState('No indents match your filters', 'Try clearing your search query or switching category.', Boolean(AppState.indentSearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))) : displayed.map(g => {
           const isExp = this.expandedPermits.has(g.key);
           const isPending = g.status === 'PENDING';
           const passNumber = g.transitPass || g.permitNumber || 'Pending Official Pass';
@@ -425,7 +425,7 @@ const WorkspaceIndents = {
             </thead>
             <tbody>
               ${filtered.length === 0 ? `
-                <tr><td colspan="11" style="text-align:center;padding:3.5rem;color:var(--text-muted);">No indents found matching filter</td></tr>
+                <tr><td colspan="11" style="padding:0;">${AppComponents.renderEmptyState('No indents match your filters', 'Try clearing your search query or switching category.', Boolean(AppState.indentSearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL')))}</td></tr>
               ` : displayed.map((g, idx) => {
                 const isExp = this.expandedPermits.has(g.key);
                 const isPending = g.status === 'PENDING';
@@ -508,6 +508,45 @@ const WorkspaceIndents = {
 
   renderInlineIndentSKUs(g, isMobile = false, colspan = 11) {
     const linesToDisplay = g.filteredLines || g.lines || [];
+
+    if (isMobile) {
+      return `
+        <div class="mobile-sku-expansion">
+          <div class="mobile-sku-expansion-header">
+            <div class="mobile-sku-expansion-meta">
+              <span class="nested-section-title" style="margin:0;">Itemised Products</span>
+              <span class="mobile-sku-count num-tabular">${linesToDisplay.length} ${linesToDisplay.length === 1 ? 'SKU' : 'SKUs'} · ${AppUtils.formatNumber(g.totalEqCases)} cs</span>
+            </div>
+            <button type="button" class="action-btn mobile-open-pass-btn" data-action="inspect-permit" data-key="${AppUtils.escapeHtml(g.key)}">
+              <span>Full Pass</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>
+          <div class="mobile-sku-list">
+            ${linesToDisplay.map(l => {
+              const btlCount = parseInt(l.Bottles || 0, 10);
+              return `
+                <div class="mobile-sku-row">
+                  <div class="mobile-sku-main">
+                    <div class="mobile-sku-name">${AppUtils.escapeHtml(l['Product Name'] || l.ProductName)}</div>
+                    <div class="mobile-sku-tags">
+                      ${AppComponents.renderCategoryBadge(AppUtils.getProductCategory(l))}
+                      <span class="pack-pill">${AppUtils.escapeHtml(l['Pack Size'] || l.Size)}</span>
+                      ${btlCount > 0 ? `<span class="mobile-sku-btls num-tabular">+${AppUtils.formatInteger(btlCount)} btls</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="mobile-sku-metrics">
+                    <div class="mobile-sku-cases num-tabular">${AppUtils.formatNumber(l.Cases || 0, 0)} <span class="unit">cs</span></div>
+                    <div class="mobile-sku-mrp num-tabular">${AppUtils.formatCurrencyINR(l['Total MRP'] || l.TotalMRP)}</div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
     const innerHTML = `
       <div class="nested-expansion-container" style="padding:0.75rem 1rem;">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.5rem;">
@@ -542,8 +581,6 @@ const WorkspaceIndents = {
         </table>
       </div>
     `;
-
-    if (isMobile) return innerHTML;
 
     return `
       <tr class="nested-expansion-row">
@@ -610,7 +647,10 @@ const WorkspaceIndents = {
         }
         WorkspaceIndents.renderIndentsResults();
       } else if (action === 'copy-picklist') {
-        const pickList = (AppState.movementData && AppState.movementData.pending_pick_list) || [];
+        let pickList = (AppState.movementData && AppState.movementData.pending_pick_list) || [];
+        if (AppState.categoryFilter && AppState.categoryFilter !== 'ALL') {
+          pickList = pickList.filter(item => item.category === AppState.categoryFilter);
+        }
         const text = AppComponents.formatPickListText(pickList);
         AppUtils.copyToClipboard(text, 'Warehouse floor pick-list copied');
       } else if (action === 'print-picklist') {

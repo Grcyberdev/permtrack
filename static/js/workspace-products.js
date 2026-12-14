@@ -41,10 +41,12 @@ const WorkspaceProducts = {
     const sortCol = AppState.productSortCol || 'dispatched_cases';
     const sortDir = AppState.productSortDir || 'desc';
     const mult = sortDir === 'asc' ? 1 : -1;
+    const isSingleDay = (AppState.horizonMode === 'day') || ((d.daily_series || []).length <= 1);
 
     return [...brands].sort((a, b) => {
-      let valA = a[sortCol];
-      let valB = b[sortCol];
+      const effCol = (sortCol === 'velocity_per_day' && isSingleDay) ? 'rolling_velocity_10d' : sortCol;
+      let valA = a[effCol];
+      let valB = b[effCol];
       if (typeof valA === 'string') {
         return (valA || '').localeCompare(valB || '') * mult;
       }
@@ -60,7 +62,9 @@ const WorkspaceProducts = {
 
     const data = AppState.movementData;
     if (!data) {
-      container.innerHTML = `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Products...</div>`;
+      container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+        ? AppComponents.renderSkeleton('table')
+        : `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Products...</div>`;
       return;
     }
 
@@ -159,6 +163,7 @@ const WorkspaceProducts = {
 
     const brands = this.getFilteredBrands(data);
     const isSingleDay = (AppState.horizonMode === 'day') || ((data.daily_series || []).length <= 1);
+    const sampleWinDays = (brands.find(b => b.rolling_window_days > 0) || {}).rolling_window_days || 10;
 
     const totalDispatched = brands.reduce((acc, b) => acc + (b.dispatched_cases || 0), 0);
     const totalMRP = brands.reduce((acc, b) => acc + (b.total_mrp || 0), 0);
@@ -174,9 +179,7 @@ const WorkspaceProducts = {
     // Responsive Mobile Cards View (< 768px)
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${brands.length === 0 ? `
-          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No brands match search or filter criteria</div>
-        ` : brands.map(b => {
+        ${brands.length === 0 ? AppComponents.renderEmptyState('No brands match your filters', 'Try clearing your search query or switching category.', Boolean(AppState.productSearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))) : brands.map(b => {
           const isExp = this.expandedBrands.has(b.name);
           const barW = Math.max(4, Math.round(((b.dispatched_cases || 0) / maxDispatched) * 100));
           return `
@@ -209,8 +212,8 @@ const WorkspaceProducts = {
                   <span class="m-metric-val">${AppUtils.formatInteger(b.bottles)}</span>
                 </div>
                 <div>
-                  <span class="m-metric-label">${isSingleDay ? 'Packs' : 'Velocity'}</span>
-                  <span class="m-metric-val">${isSingleDay ? Object.keys(b.pack_breakdown || {}).length + ' sizes' : AppUtils.formatNumber(b.velocity_per_day, 1) + ' cs/d'}</span>
+                  <span class="m-metric-label">${isSingleDay ? `${b.rolling_window_days || sampleWinDays}d Avg` : 'Velocity'}</span>
+                  <span class="m-metric-val">${AppUtils.formatNumber(isSingleDay ? (b.rolling_velocity_10d !== undefined ? b.rolling_velocity_10d : b.velocity_per_day) : b.velocity_per_day, 1)} cs/d</span>
                 </div>
               </div>
 
@@ -256,8 +259,8 @@ const WorkspaceProducts = {
                 <th class="th-sortable" style="text-align:right;" data-action="sort" data-col="bottles">
                   Loose Bottles ${this.renderSortIndicator('bottles')}
                 </th>
-                <th class="th-sortable" style="text-align:right;" data-action="sort" data-col="velocity_per_day">
-                  Velocity ${this.renderSortIndicator('velocity_per_day')}
+                <th class="th-sortable" style="text-align:right;" data-action="sort" data-col="velocity_per_day" title="${isSingleDay ? `Rolling ${sampleWinDays}-operating-day moving average` : 'Average daily velocity for selected period'}">
+                  ${isSingleDay ? `${sampleWinDays}d Avg` : 'Velocity'} ${this.renderSortIndicator('velocity_per_day')}
                 </th>
                 <th style="width:100px;">Volume Share</th>
                 <th class="th-sortable" style="text-align:right;" data-action="sort" data-col="total_mrp">
@@ -268,7 +271,7 @@ const WorkspaceProducts = {
             </thead>
             <tbody>
               ${brands.length === 0 ? `
-                <tr><td colspan="11" style="text-align:center;padding:3.5rem;color:var(--text-muted);">No brands match search or filter criteria</td></tr>
+                <tr><td colspan="11" style="padding:0;">${AppComponents.renderEmptyState('No brands match your filters', 'Try clearing your search query or switching category.', Boolean(AppState.productSearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL')))}</td></tr>
               ` : brands.map((b, idx) => {
                 const isExp = this.expandedBrands.has(b.name);
                 const barW = Math.max(4, Math.round(((b.dispatched_cases || 0) / maxDispatched) * 100));
@@ -302,7 +305,17 @@ const WorkspaceProducts = {
                       ${AppUtils.formatInteger(b.bottles)}
                     </td>
                     <td class="cell-num" style="text-align:right;color:var(--text-secondary);">
-                      ${isSingleDay ? '—' : AppUtils.formatNumber(b.velocity_per_day, 1) + ' cs/d'}
+                      ${(() => {
+                        const displayVel = isSingleDay
+                          ? (b.rolling_velocity_10d !== undefined ? b.rolling_velocity_10d : b.velocity_per_day)
+                          : b.velocity_per_day;
+                        const dPct = b.velocity_vs_avg_pct;
+                        const showDelta = isSingleDay && (b.dispatched_cases || 0) > 0 && (b.rolling_window_days || 0) > 1 && dPct !== null && dPct !== undefined && !isNaN(dPct);
+                        const deltaChip = showDelta
+                          ? `<div style="font-size:0.68rem;font-weight:700;color:${dPct >= 0 ? 'var(--status-success)' : 'var(--status-danger)'};">${dPct > 0 ? '+' : ''}${Number(dPct).toFixed(0)}% today</div>`
+                          : '';
+                        return `<div>${AppUtils.formatNumber(displayVel, 1)} cs/d</div>${deltaChip}`;
+                      })()}
                     </td>
                     <td>
                       <div class="inline-volume-bar">
@@ -312,8 +325,8 @@ const WorkspaceProducts = {
                     <td class="cell-num" style="text-align:right;font-weight:700;color:var(--accent-amber);">
                       ${AppUtils.formatCurrencyINR(b.total_mrp)}
                     </td>
-                    <td style="text-align:center;">
-                      ${AppComponents.renderSparklineSVG(b.daily_sparkline || [])}
+                    <td style="text-align:center;" title="${isSingleDay ? `Last ${b.rolling_window_days || sampleWinDays} operating days trend` : 'Period daily trend'}">
+                      ${AppComponents.renderSparklineSVG(isSingleDay ? (b.rolling_sparkline_10d || []) : (b.daily_sparkline || []))}
                     </td>
                   </tr>
                   ${isExp ? this.renderInlineBrandDetails(b, false, 11) : ''}
@@ -346,6 +359,65 @@ const WorkspaceProducts = {
     const packs = b.pack_breakdown || {};
     const buyers = b.top_buyers || [];
 
+    if (isMobile) {
+      const packEntries = Object.entries(packs);
+      return `
+        <div class="mobile-sku-expansion">
+          <div class="mobile-sku-expansion-header">
+            <div class="mobile-sku-expansion-meta">
+              <span class="nested-section-title" style="margin:0;">Pack Sizes Moved</span>
+              <span class="mobile-sku-count num-tabular">${packEntries.length} ${packEntries.length === 1 ? 'size' : 'sizes'}</span>
+            </div>
+          </div>
+          <div class="mobile-sku-list">
+            ${packEntries.length === 0 ? `
+              <div style="padding:0.75rem;color:var(--text-muted);font-size:0.78rem;">No pack breakdown available</div>
+            ` : packEntries.map(([sz, info]) => {
+              const btlCount = parseInt(info.bottles || 0, 10);
+              const pendCs = Number(info.pending_cases || 0);
+              return `
+                <div class="mobile-sku-row">
+                  <div class="mobile-sku-main">
+                    <div class="mobile-sku-tags">
+                      <span class="pack-pill">${AppUtils.escapeHtml(sz)}</span>
+                      ${btlCount > 0 ? `<span class="mobile-sku-btls num-tabular">+${AppUtils.formatInteger(btlCount)} btls</span>` : ''}
+                      ${pendCs > 0 ? `<span class="brand-pack-pending num-tabular">+${AppUtils.formatNumber(pendCs)} pend</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="mobile-sku-metrics">
+                    <div class="mobile-sku-cases num-tabular">${AppUtils.formatNumber(info.cases)} <span class="unit">cs</span></div>
+                    <div class="mobile-sku-mrp num-tabular">${AppUtils.formatCurrencyINR(info.mrp)}</div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          <div class="mobile-sku-expansion-header" style="border-top:1px solid var(--border-hairline);">
+            <div class="mobile-sku-expansion-meta">
+              <span class="nested-section-title" style="margin:0;">Top Retailers</span>
+              <span class="mobile-sku-count num-tabular">${buyers.length}</span>
+            </div>
+          </div>
+          <div class="mobile-sku-list">
+            ${buyers.length === 0 ? `
+              <div style="padding:0.75rem;color:var(--text-muted);font-size:0.78rem;">No direct buyer records found</div>
+            ` : buyers.map(byr => `
+              <div class="mobile-sku-row" data-action="inspect-party" data-name="${AppUtils.escapeHtml(byr.name)}" style="cursor:pointer;">
+                <div class="mobile-sku-main">
+                  <div class="mobile-sku-name">${AppUtils.escapeHtml(byr.name)}</div>
+                </div>
+                <div class="mobile-sku-metrics">
+                  <div class="mobile-sku-cases num-tabular">${AppUtils.formatNumber(byr.cases)} <span class="unit">cs</span></div>
+                  <div class="mobile-sku-mrp num-tabular">${AppUtils.formatCurrencyINR(byr.mrp)}</div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
     const innerHTML = `
       <div class="nested-expansion-container" style="padding:0.875rem 1.25rem;">
         <div class="nested-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;">
@@ -355,7 +427,8 @@ const WorkspaceProducts = {
               <thead>
                 <tr>
                   <th>Pack Size</th>
-                  <th style="text-align:right;">Cases</th>
+                  <th style="text-align:right;">Dispatched</th>
+                  <th style="text-align:right;">Pending</th>
                   <th style="text-align:right;">Loose Btls</th>
                   <th style="text-align:right;">Total MRP</th>
                 </tr>
@@ -363,8 +436,9 @@ const WorkspaceProducts = {
               <tbody>
                 ${Object.entries(packs).map(([sz, info]) => `
                   <tr>
-                    <td style="font-weight:600;">${AppUtils.escapeHtml(sz)}</td>
-                    <td class="cell-num" style="text-align:right;">${AppUtils.formatNumber(info.cases)} cs</td>
+                    <td style="font-weight:600;"><span class="pack-pill">${AppUtils.escapeHtml(sz)}</span></td>
+                    <td class="cell-num" style="text-align:right;font-weight:600;">${AppUtils.formatNumber(info.cases)} cs</td>
+                    <td class="cell-num" style="text-align:right;color:${(info.pending_cases || 0) > 0 ? 'var(--status-warning)' : 'var(--text-muted)'};font-weight:${(info.pending_cases || 0) > 0 ? '700' : '400'};">${(info.pending_cases || 0) > 0 ? AppUtils.formatNumber(info.pending_cases) + ' cs' : '—'}</td>
                     <td class="cell-num" style="text-align:right;color:var(--text-muted);">${AppUtils.formatInteger(info.bottles)}</td>
                     <td class="cell-num" style="text-align:right;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(info.mrp)}</td>
                   </tr>
@@ -403,8 +477,6 @@ const WorkspaceProducts = {
         </div>
       </div>
     `;
-
-    if (isMobile) return innerHTML;
 
     return `
       <tr class="nested-expansion-row">
@@ -453,9 +525,7 @@ const WorkspaceProducts = {
 
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${packs.length === 0 ? `
-          <div style="text-align:center;padding:3rem 1rem;color:var(--text-muted);">No pack size records found</div>
-        ` : packs.map((p, idx) => {
+        ${packs.length === 0 ? AppComponents.renderEmptyState('No pack size records found', 'Try switching category filter or selecting another operating period.', Boolean(AppState.categoryFilter && AppState.categoryFilter !== 'ALL')) : packs.map((p, idx) => {
           const packName = p.size || p.pack_size || 'Unknown';
           return `
             <div class="mobile-entity-card">
@@ -498,16 +568,18 @@ const WorkspaceProducts = {
             <thead>
               <tr>
                 <th style="width:36px;">#</th>
-                <th class="sortable-th" data-action="sort-packs" data-col="size">Pack Format / Container Size ${this.renderPackSortIndicator('size')}</th>
-                <th class="sortable-th" data-action="sort-packs" data-col="category">Category ${this.renderPackSortIndicator('category')}</th>
-                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="cases">Cases Moved ${this.renderPackSortIndicator('cases')}</th>
-                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="bottles">Loose Bottles ${this.renderPackSortIndicator('bottles')}</th>
-                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="share_pct">Volume Share ${this.renderPackSortIndicator('share_pct')}</th>
-                <th class="sortable-th" style="text-align:right;" data-action="sort-packs" data-col="mrp">Total MRP (₹) ${this.renderPackSortIndicator('mrp')}</th>
+                <th class="th-sortable" data-action="sort-packs" data-col="size">Pack Format / Container Size ${this.renderPackSortIndicator('size')}</th>
+                <th class="th-sortable" data-action="sort-packs" data-col="category">Category ${this.renderPackSortIndicator('category')}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="sort-packs" data-col="cases">Cases Moved ${this.renderPackSortIndicator('cases')}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="sort-packs" data-col="bottles">Loose Bottles ${this.renderPackSortIndicator('bottles')}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="sort-packs" data-col="share_pct">Volume Share ${this.renderPackSortIndicator('share_pct')}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="sort-packs" data-col="mrp">Total MRP (₹) ${this.renderPackSortIndicator('mrp')}</th>
               </tr>
             </thead>
             <tbody>
-              ${packs.map((p, idx) => {
+              ${packs.length === 0 ? `
+                <tr><td colspan="7" style="padding:0;">${AppComponents.renderEmptyState('No pack size records found', 'Try switching category filter or selecting another operating period.', Boolean(AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))}</td></tr>
+              ` : packs.map((p, idx) => {
                 const packName = p.size || p.pack_size || 'Unknown';
                 return `
                   <tr>
@@ -611,7 +683,10 @@ const WorkspaceProducts = {
           window.switchWorkspace('indents');
         }
       } else if (action === 'copy-picklist') {
-        const pickList = (AppState.movementData && AppState.movementData.pending_pick_list) || [];
+        let pickList = (AppState.movementData && AppState.movementData.pending_pick_list) || [];
+        if (AppState.categoryFilter && AppState.categoryFilter !== 'ALL') {
+          pickList = pickList.filter(item => item.category === AppState.categoryFilter);
+        }
         const text = AppComponents.formatPickListText(pickList);
         AppUtils.copyToClipboard(text, 'Warehouse floor pick-list copied');
       } else if (action === 'print-picklist') {
