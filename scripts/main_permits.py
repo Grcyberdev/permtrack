@@ -42,6 +42,7 @@ def parse_args():
     parser.add_argument("--dispatched-lookback", type=int, default=2, help="Number of days to look back for dispatched permits to capture midnight crossover approvals (defaults to 2)")
     parser.add_argument("--allow-partial", action="store_true", default=False, help="Allow saving partial results even if extraction errors occurred")
     parser.add_argument("--cost-catalog-only", action="store_true", default=False, help="Harvest official printindent Basic & MRP costs into sku_cost_catalog.json without modifying any permit backups")
+    parser.add_argument("--max-harvest-indents", type=int, default=45, help="Max printindent tabs to open per bond during cost-catalog-only harvest (avoids portal rate limits)")
     parser.add_argument("--skip-print-indent", action="store_true", default=False, help="Skip printindent cost extraction during normal scrape")
     return parser.parse_args()
 
@@ -546,47 +547,92 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
         print(f"   ⚠️ [printindent] Could not locate Col 1 Indent modal for {indent_num}")
         return [], False
 
-    # Ensure search root includes modal-header (not just modal-body)
-    search_root = modal_container
-    try:
-        parents = modal_container.find_elements(By.XPATH, "./ancestor-or-self::div[contains(@class, 'modal-content') or contains(@class, 'modal-dialog')][1]")
-        if parents:
-            search_root = parents[0]
-    except Exception:
-        pass
-
-    # Locate the blue Print icon button in the Indent modal header
+    # Walk UP to the outermost visible modal/dialog wrapper so modal header buttons are ALWAYS in scope,
+    # then locate the blue Print icon button (`<a href="#">` / `<button>` with print icon) via a single JS scan.
     print_btn = None
-    xpath_candidates = [
-        ".//a[contains(@onclick, 'printindent') or contains(@href, 'printindent')]",
-        ".//button[contains(@onclick, 'printindent')]",
-        ".//a[.//*[contains(@class, 'print')]]",
-        ".//button[.//*[contains(@class, 'print')]]",
-        ".//a[contains(@onclick, 'print') or contains(@onclick, 'Print') or contains(@title, 'Print') or contains(@data-original-title, 'Print') or contains(@id, 'print') or contains(@class, 'print')]",
-        ".//button[contains(@onclick, 'print') or contains(@onclick, 'Print') or contains(@title, 'Print') or contains(@data-original-title, 'Print') or contains(@id, 'print') or contains(@class, 'print')]",
-        ".//i[contains(@class, 'fa-print') or contains(@class, 'glyphicon-print') or contains(@class, 'printer')]/parent::*",
-        # Fallback: primary/info icon button in modal header (excluding close button and table links)
-        ".//a[contains(@class, 'btn-primary') or contains(@class, 'btn-info')][not(ancestor::table) and not(contains(@class, 'close'))]",
-        ".//button[contains(@class, 'btn-primary') or contains(@class, 'btn-info')][not(ancestor::table) and not(contains(@class, 'close'))]",
-    ]
-    for xp in xpath_candidates:
-        try:
-            btns = [b for b in search_root.find_elements(By.XPATH, xp) if b.is_displayed()]
-            if btns:
-                print_btn = btns[0]
-                break
-        except Exception:
-            continue
+    try:
+        print_btn = driver.execute_script("""
+            const isVis = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+
+            // 1. Walk up from matched modal element to the full dialog root (stopping before body/main page)
+            let root = arguments[0];
+            let cur = root;
+            while (cur && cur.parentElement && cur.parentElement !== document.body) {
+                const p = cur.parentElement;
+                const cls = String(p.className || '').toLowerCase();
+                const id = String(p.id || '').toLowerCase();
+                const role = String(p.getAttribute('role') || '').toLowerCase();
+                if (cls.includes('modal') || cls.includes('popup') || cls.includes('dialog') || id.includes('modal') || id.includes('popup') || role === 'dialog') {
+                    root = p;
+                }
+                cur = p;
+            }
+
+            const notMainTable = (el) => !el.closest('#my-table-sorter') && !el.closest('table.dataTable') && !el.closest('table');
+            const notClose = (el) => {
+                const cls = String(el.className || '').toLowerCase();
+                const txt = (el.textContent || '').trim();
+                const dis = el.getAttribute('data-dismiss') || el.getAttribute('data-bs-dismiss') || '';
+                return !cls.includes('close') && !dis && txt !== '×' && txt !== 'X' && txt !== '✕';
+            };
+
+            const scoreBtn = (el) => {
+                if (!isVis(el) || !notMainTable(el) || !notClose(el)) return -1;
+                const html = (el.outerHTML || '').toLowerCase();
+                const oc = String(el.getAttribute('onclick') || '').toLowerCase();
+                const href = String(el.getAttribute('href') || '').toLowerCase();
+                const title = String(el.getAttribute('title') || el.getAttribute('data-original-title') || el.getAttribute('aria-label') || '').toLowerCase();
+                if (oc.includes('printindent') || href.includes('printindent')) return 100;
+                if (html.includes('fa-print') || html.includes('glyphicon-print') || html.includes('printer') || html.includes('icon-print')) return 90;
+                if (oc.includes('print') || title.includes('print') || html.includes('print')) return 80;
+                // Screenshot 3 shows blue primary <a href="#"> button next to PDF & Close in modal header
+                if (el.tagName === 'A' && (href === '#' || href.endsWith('#')) && (html.includes('btn-primary') || html.includes('btn-info') || html.includes('<i') || html.includes('<svg'))) return 60;
+                if (html.includes('btn-primary') || html.includes('btn-info')) return 50;
+                return -1;
+            };
+
+            let best = null;
+            let bestScore = -1;
+            const candidates = Array.from(root.querySelectorAll('a, button, i, span[onclick], img[onclick]'));
+            for (const c of candidates) {
+                const target = (c.tagName === 'I' && c.parentElement && (c.parentElement.tagName === 'A' || c.parentElement.tagName === 'BUTTON')) ? c.parentElement : c;
+                const sc = scoreBtn(target);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    best = target;
+                }
+            }
+            return best;
+        """, modal_container)
+    except Exception as e_find_p:
+        print(f"   ⚠️ [printindent] JS print-button scan error for {indent_num}: {e_find_p}")
 
     if not print_btn:
-        try:
-            dbg = driver.execute_script("""
-                const root = arguments[0];
-                return Array.from(root.querySelectorAll('a, button')).filter(el => !el.closest('table')).slice(0, 8).map(el => el.outerHTML.slice(0, 180));
-            """, search_root)
-            print(f"   ⚠️ [printindent] Print icon not found in modal for {indent_num}. Header buttons: {dbg}")
-        except Exception:
-            print(f"   ⚠️ [printindent] Print icon not found in modal for {indent_num}.")
+        if not getattr(open_and_parse_print_indent, "_logged_dom_once", False):
+            open_and_parse_print_indent._logged_dom_once = True
+            try:
+                dbg = driver.execute_script("""
+                    let root = arguments[0];
+                    let cur = root;
+                    while (cur && cur.parentElement && cur.parentElement !== document.body) {
+                        const p = cur.parentElement;
+                        const cls = String(p.className || '').toLowerCase();
+                        const id = String(p.id || '').toLowerCase();
+                        if (cls.includes('modal') || cls.includes('popup') || cls.includes('dialog') || id.includes('modal') || id.includes('popup')) root = p;
+                        cur = p;
+                    }
+                    const btns = Array.from(root.querySelectorAll('a, button, i, svg')).filter(el => !el.closest('table')).slice(0, 12).map(el => el.outerHTML.slice(0, 160));
+                    return { rootTag: root.tagName, rootId: root.id, rootClass: root.className, btns };
+                """, modal_container)
+                print(f"   ⚠️ [printindent] Print icon not found for {indent_num}. Modal debug: {dbg}")
+            except Exception:
+                print(f"   ⚠️ [printindent] Print icon not found for {indent_num}.")
         purge_all_modals(driver)
         return [], False
 
@@ -1464,6 +1510,7 @@ def scrape_permits_from_stock_dispatch(
     scrape_print_indent=True,
     cost_catalog_only=False,
     harvested_indents=None,
+    max_harvest_indents=45,
 ):
     """
     Scrapes permits from Stock Dispatch (Retailer Indent) page.
@@ -1477,6 +1524,7 @@ def scrape_permits_from_stock_dispatch(
     if harvested_indents is None:
         harvested_indents = set()
     cost_updates_this_call = 0
+    harvest_attempts_this_call = 0
     if lookback_days > 0:
         start_date = target_date - timedelta(days=lookback_days)
         end_date = target_date
@@ -1615,6 +1663,9 @@ def scrape_permits_from_stock_dispatch(
 
                     # Dedicated Cost Catalog Harvest Mode: ONLY scrape printindent into sku_cost_catalog.json
                     if cost_catalog_only:
+                        if harvest_attempts_this_call >= max_harvest_indents:
+                            print(f"   ✅ [Cost Harvest] Reached polite batch cap ({max_harvest_indents} indents) for {bond_type} {status_filter}; stopping cleanly.")
+                            break
                         if indent_num and indent_num not in harvested_indents:
                             cache_k = (indent_num or "").strip()
                             alt_k = (permit_num or "").strip()
@@ -1623,9 +1674,24 @@ def scrape_permits_from_stock_dispatch(
                             if cached_items and not _needs_cost_refresh(cached_items, cost_catalog, max_age_days=14):
                                 harvested_indents.add(indent_num)
                                 continue
-                            pi_lines, pi_ok = open_and_parse_print_indent(
-                                driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
-                            )
+                            harvest_attempts_this_call += 1
+                            try:
+                                pi_lines, pi_ok = open_and_parse_print_indent(
+                                    driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                                )
+                            except Exception as e_pi_rate:
+                                if "too many requests" in str(e_pi_rate).lower() or "alert" in str(e_pi_rate).lower():
+                                    print("   ⏳ [Cost Harvest] Portal rate-limit alert detected; pausing 65s...")
+                                    try:
+                                        driver.switch_to.alert.accept()
+                                    except Exception:
+                                        pass
+                                    time.sleep(65)
+                                    pi_lines, pi_ok = open_and_parse_print_indent(
+                                        driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                                    )
+                                else:
+                                    pi_lines, pi_ok = [], False
                             harvested_indents.add(indent_num)
                             if pi_ok and pi_lines and cost_catalog is not None:
                                 added = cost_cat.upsert_print_indent_lines(
@@ -1633,6 +1699,7 @@ def scrape_permits_from_stock_dispatch(
                                 )
                                 cost_updates_this_call += added
                                 print(f"   💰 [Cost Harvest] {indent_num}: +{added} SKU rates (Catalog total: {len(cost_catalog.get('skus', {}))})")
+                            time.sleep(0.8)
                         continue
                     
                     if is_completed:
@@ -2027,6 +2094,9 @@ def scrape_permits_from_stock_dispatch(
                 except Exception as e_save_cc:
                     print(f"   ⚠️ Non-fatal cost catalog checkpoint save error: {e_save_cc}")
 
+            if cost_catalog_only and harvest_attempts_this_call >= max_harvest_indents:
+                break
+
             next_btn = get_next_page_button(driver)
             if next_btn:
                 page_num += 1
@@ -2083,6 +2153,7 @@ def run_scraper_for_credentials(
     cost_catalog=None,
     scrape_print_indent=True,
     cost_catalog_only=False,
+    max_harvest_indents=45,
 ):
     """Runs scraper for a single credential user with automatic proxy rotation and retry recovery on network drop."""
     print(f"\n🚀 Running scraper for {bond_type} ({username}){' [COST HARVEST ONLY]' if cost_catalog_only else ''}...")
@@ -2117,14 +2188,16 @@ def run_scraper_for_credentials(
                 driver, wait, target_date, bond_type, status_filter="Pending",
                 lookback_days=lookback_days, completed_cache=completed_cache,
                 cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
-                cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents
+                cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents,
+                max_harvest_indents=max_harvest_indents
             )
             c_recs, c_ok, c_errs = scrape_permits_from_stock_dispatch(
                 driver, wait, target_date, bond_type, status_filter="Pass Issued",
                 lookback_days=(lookback_days if cost_catalog_only else dispatched_lookback),
                 completed_cache=completed_cache,
                 cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
-                cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents
+                cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents,
+                max_harvest_indents=max_harvest_indents
             )
             
             pending_records = p_recs
@@ -2268,7 +2341,8 @@ def main():
                 imfl_user, imfl_pass, target_date, "IMFL", args.headless,
                 lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
                 completed_cache=completed_cache, cost_catalog=cost_catalog,
-                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only
+                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only,
+                max_harvest_indents=args.max_harvest_indents
             )
             all_pending.extend(p)
             all_completed.extend(c)
@@ -2290,7 +2364,8 @@ def main():
                 cs_user, cs_pass, target_date, "CS", args.headless,
                 lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
                 completed_cache=completed_cache, cost_catalog=cost_catalog,
-                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only
+                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only,
+                max_harvest_indents=args.max_harvest_indents
             )
             all_pending.extend(p)
             all_completed.extend(c)

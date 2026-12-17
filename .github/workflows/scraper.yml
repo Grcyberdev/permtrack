@@ -26,7 +26,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: permit-scraper-${{ github.event.inputs.date || github.event.inputs.target_date || github.event.client_payload.date || github.event.client_payload.target_date || 'live' }}
+  group: permit-scraper-${{ (github.event.inputs.cost_catalog_only == 'true' || github.event.client_payload.cost_catalog_only == 'true') && 'cost-harvest' || github.event.inputs.date || github.event.inputs.target_date || github.event.client_payload.date || github.event.client_payload.target_date || 'live' }}
   cancel-in-progress: false
 
 jobs:
