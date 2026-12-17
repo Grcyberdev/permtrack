@@ -562,6 +562,12 @@ def upsert_print_indent_lines(
 
         prev = skus.get(sku_key)
         history = list((prev or {}).get("price_history") or [])
+        # Drop any legacy corrupted CS line-total MRP points (e.g. > 4.5x landed) from history
+        if landed_btl > 0:
+            history = [
+                h for h in history
+                if float(h.get("mrp_per_bottle") or 0) <= max(landed_btl * 4.5, 5000.0)
+            ]
         obs_count = int((prev or {}).get("observations_count") or 0) + 1
 
         # Record initial or changed price point into price_history

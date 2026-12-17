@@ -820,6 +820,11 @@ def _needs_cost_refresh(brand_lines, catalog, max_age_days=7):
             return True
         if str(entry.get("last_seen_date") or "") < cutoff:
             return True
+        # Auto-heal any CS entry whose unit MRP previously captured line-total MRP
+        e_landed = float(entry.get("landed_per_bottle") or 0)
+        e_mrp = float(entry.get("mrp_per_bottle") or 0)
+        if e_landed > 0 and e_mrp > max(e_landed * 4.5, 500.0):
+            return True
     return False
 
 def open_and_parse_form34(driver, wait, indent_num, cols):
