@@ -210,6 +210,50 @@ def test_country_spirit_modal_merge():
     assert masti_300["LPL"] == 24.0
     print("✅ test_country_spirit_modal_merge passed!")
 
+
+def test_canonical_brand_grouping_and_families():
+    import app as backend
+    aliases = backend._load_brand_aliases()
+
+    # 1. Bucket-1 safe typo/backtick/HTML cleanup merges
+    k1, _ = backend.resolve_canonical_brand("MCDOWELLS NO1. CELEBRATION MATURED XXX RUM", aliases)
+    k2, _ = backend.resolve_canonical_brand("MCDOWELL`S NO1. CELEBRATION MATURED XXX RUM", aliases)
+    assert k1 == k2
+
+    ib1, _ = backend.resolve_canonical_brand("SEAGRAM`S IMPERIAL BLUE SUPERIOR GRAIN WHISKY", aliases)
+    ib2, _ = backend.resolve_canonical_brand("SEAGRAMSS IMPERIAL BLUE SUPERIOR GRAIN WHISKY", aliases)
+    assert ib1 == ib2
+
+    wm1, _ = backend.resolve_canonical_brand("WHITE MAGIC TANGO GIN &amp; ORANGE", aliases)
+    wm2, _ = backend.resolve_canonical_brand("WHITE MAGIC TANGO GIN & ORANGE", aliases)
+    assert wm1 == wm2
+    assert backend.clean_brand_display_name("WHITE MAGIC TANGO GIN &amp; ORANGE") == "WHITE MAGIC TANGO GIN & ORANGE"
+
+    t1, _ = backend.resolve_canonical_brand("TEACHER`S HIGHLAND CREAM BLENDED SW", aliases)
+    t2, _ = backend.resolve_canonical_brand("TEACHERS HIGHLAND CREAM BLENDED SW", aliases)
+    t3, _ = backend.resolve_canonical_brand("TEACHER`S HIGHLAND CREAM BLENDED SCOTCH WHISKY", aliases)
+    assert t1 == t2 == t3
+
+    # 2. Bucket-2 curated brand families (Tuborg & Carlsberg)
+    tb1, tf1 = backend.resolve_canonical_brand("TUBORG STRONG BEER", aliases)
+    tb2, tf2 = backend.resolve_canonical_brand("TUBORG STRONG PREMIUM MALT BEER", aliases)
+    tb3, tf3 = backend.resolve_canonical_brand("TUBORG STRONG SUPREME PREMIUM BEER", aliases)
+    assert tb1 == tb2 == tb3
+    assert tf1 == tf2 == tf3 == "TUBORG STRONG BEER"
+
+    cb1, cf1 = backend.resolve_canonical_brand("CARLSBERG ELEPHANT STRONG SUPER PREMIUM BEER", aliases)
+    cb2, cf2 = backend.resolve_canonical_brand("CARLSBERG PREMIUM ELEPHANT STRONG BEER", aliases)
+    assert cb1 == cb2
+    assert cf1 == cf2 == "CARLSBERG ELEPHANT STRONG BEER"
+
+    # 3. Distinct market products MUST NEVER merge
+    lux, _ = backend.resolve_canonical_brand("MCDOWELL`S NO.1 LUXURY BLENDED WHISKY", aliases)
+    res, _ = backend.resolve_canonical_brand("MCDOWELL`S NO.1 RESERVE WHISKY", aliases)
+    assert lux != res
+    assert backend.resolve_canonical_brand("MASTI", aliases)[0] != backend.resolve_canonical_brand("MASTI SPECIAL", aliases)[0]
+    assert backend.resolve_canonical_brand("OFFICERS CHOICE PREMIUM WHISKY (PET)", aliases)[0] != backend.resolve_canonical_brand("OFFICER`S CHOICE PREMIUM WHISKY", aliases)[0]
+    print("✅ test_canonical_brand_grouping_and_families passed!")
+
 def test_ghost_line_pruning():
     from reconciler import clean_permit_records
     # Simulate an indent with genuine Form-34 records and injected modal ghost lines

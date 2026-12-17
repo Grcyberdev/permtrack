@@ -30,6 +30,7 @@ from reconciler import (
     get_unique_indent_id,
     get_record_effective_date_key
 )
+import cost_catalog as cost_cat
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Permit & Dispatch Scraper")
@@ -40,6 +41,8 @@ def parse_args():
     parser.add_argument("--lookback-days", type=int, default=7, help="Number of days to look back for pending permits (defaults to 7)")
     parser.add_argument("--dispatched-lookback", type=int, default=2, help="Number of days to look back for dispatched permits to capture midnight crossover approvals (defaults to 2)")
     parser.add_argument("--allow-partial", action="store_true", default=False, help="Allow saving partial results even if extraction errors occurred")
+    parser.add_argument("--cost-catalog-only", action="store_true", default=False, help="Harvest official printindent Basic & MRP costs into sku_cost_catalog.json without modifying any permit backups")
+    parser.add_argument("--skip-print-indent", action="store_true", default=False, help="Skip printindent cost extraction during normal scrape")
     return parser.parse_args()
 
 def set_date_input(driver, wait, elem_id, target_date):
@@ -483,6 +486,286 @@ def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=N
     
     success = len(brand_lines) > 0 and (tot_c > 0 or tot_b > 0)
     return brand_lines, tot_c, tot_b, success
+
+
+def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", indent_date=""):
+    """
+    Opens the Column 1 Indent Number modal, clicks its top-right Print icon to open
+    `/index.php/TTSVENDORCREDIT/printindent`, extracts exact Basic (Bond Billing),
+    Ad Valorem Levy, VAT, TPF, and Retail MRP per bottle & per case, closes the tab,
+    and returns `(cost_lines, success_bool)`.
+    """
+    purge_all_modals(driver)
+    if not cols or len(cols) < 2:
+        return [], False
+
+    target_cell = cols[1]
+    link = None
+    try:
+        links = target_cell.find_elements(By.XPATH, ".//a | .//button | .//span[contains(@onclick, '')]")
+        if links:
+            link = links[0]
+        else:
+            link = target_cell
+    except Exception:
+        link = target_cell
+
+    modal_container = None
+    for attempt in range(2):
+        try:
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", link)
+            time.sleep(0.2)
+            driver.execute_script("arguments[0].click();", link)
+            start_t = time.time()
+            while time.time() - start_t < 7.0:
+                time.sleep(0.3)
+                all_modals = driver.find_elements(
+                    By.XPATH,
+                    "//div[contains(@class, 'modal') and (contains(@class, 'in') or contains(@class, 'show') or contains(@style, 'block') or contains(@style, 'display: block'))]"
+                )
+                if not all_modals:
+                    all_modals = [
+                        m for m in driver.find_elements(By.XPATH, "//div[contains(@class, 'modal') or contains(@class, 'popup') or @role='dialog']")
+                        if m.is_displayed()
+                    ]
+                for m in reversed(all_modals):
+                    txt = (m.text or "").strip()
+                    if (indent_num and indent_num in txt) or ("brand" in txt.lower() and "rate per case" in txt.lower()):
+                        modal_container = m
+                        break
+                if modal_container:
+                    break
+            if modal_container:
+                break
+            purge_all_modals(driver)
+        except Exception as e_open:
+            print(f"   ⚠️ [printindent] Retry {attempt+1} opening Col 1 modal for {indent_num}: {e_open}")
+            purge_all_modals(driver)
+
+    if not modal_container:
+        print(f"   ⚠️ [printindent] Could not locate Col 1 Indent modal for {indent_num}")
+        return [], False
+
+    # Ensure search root includes modal-header (not just modal-body)
+    search_root = modal_container
+    try:
+        parents = modal_container.find_elements(By.XPATH, "./ancestor-or-self::div[contains(@class, 'modal-content') or contains(@class, 'modal-dialog')][1]")
+        if parents:
+            search_root = parents[0]
+    except Exception:
+        pass
+
+    # Locate the blue Print icon button in the Indent modal header
+    print_btn = None
+    xpath_candidates = [
+        ".//a[contains(@onclick, 'printindent') or contains(@href, 'printindent')]",
+        ".//button[contains(@onclick, 'printindent')]",
+        ".//a[.//*[contains(@class, 'print')]]",
+        ".//button[.//*[contains(@class, 'print')]]",
+        ".//a[contains(@onclick, 'print') or contains(@onclick, 'Print') or contains(@title, 'Print') or contains(@data-original-title, 'Print') or contains(@id, 'print') or contains(@class, 'print')]",
+        ".//button[contains(@onclick, 'print') or contains(@onclick, 'Print') or contains(@title, 'Print') or contains(@data-original-title, 'Print') or contains(@id, 'print') or contains(@class, 'print')]",
+        ".//i[contains(@class, 'fa-print') or contains(@class, 'glyphicon-print') or contains(@class, 'printer')]/parent::*",
+        # Fallback: primary/info icon button in modal header (excluding close button and table links)
+        ".//a[contains(@class, 'btn-primary') or contains(@class, 'btn-info')][not(ancestor::table) and not(contains(@class, 'close'))]",
+        ".//button[contains(@class, 'btn-primary') or contains(@class, 'btn-info')][not(ancestor::table) and not(contains(@class, 'close'))]",
+    ]
+    for xp in xpath_candidates:
+        try:
+            btns = [b for b in search_root.find_elements(By.XPATH, xp) if b.is_displayed()]
+            if btns:
+                print_btn = btns[0]
+                break
+        except Exception:
+            continue
+
+    if not print_btn:
+        try:
+            dbg = driver.execute_script("""
+                const root = arguments[0];
+                return Array.from(root.querySelectorAll('a, button')).filter(el => !el.closest('table')).slice(0, 8).map(el => el.outerHTML.slice(0, 180));
+            """, search_root)
+            print(f"   ⚠️ [printindent] Print icon not found in modal for {indent_num}. Header buttons: {dbg}")
+        except Exception:
+            print(f"   ⚠️ [printindent] Print icon not found in modal for {indent_num}.")
+        purge_all_modals(driver)
+        return [], False
+
+    main_window = driver.current_window_handle
+    handles_before = list(driver.window_handles)
+    cost_lines = []
+    success = False
+
+    try:
+        try:
+            print_btn.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", print_btn)
+        # Wait up to 10s for new tab to open
+        print_window = None
+        t0 = time.time()
+        while time.time() - t0 < 10.0:
+            handles_now = driver.window_handles
+            for h in handles_now:
+                if h not in handles_before:
+                    print_window = h
+                    break
+            if print_window:
+                break
+            time.sleep(0.25)
+
+        if not print_window:
+            print(f"   ⚠️ [printindent] Print icon clicked for {indent_num}, but no printindent tab opened.")
+
+        if print_window and print_window != main_window:
+            driver.switch_to.window(print_window)
+            # Wait for printindent table to load
+            t_wait = time.time()
+            while time.time() - t_wait < 10.0:
+                ready = driver.execute_script("""
+                    const tables = Array.from(document.querySelectorAll('table'));
+                    for (const tbl of tables) {
+                        const txt = (tbl.textContent || '').toLowerCase();
+                        if (txt.includes('basic') && txt.includes('mrp')) return true;
+                    }
+                    return false;
+                """)
+                if ready:
+                    break
+                time.sleep(0.3)
+
+            # Extract all rows of the cost table in ONE fast JS call using textContent
+            matrix = driver.execute_script("""
+                const tables = Array.from(document.querySelectorAll('table'));
+                let best = null;
+                let bestScore = -1;
+                for (const tbl of tables) {
+                    const txt = (tbl.textContent || '').toLowerCase();
+                    let score = 0;
+                    if (txt.includes('basic')) score += 3;
+                    if (txt.includes('ad valorem')) score += 3;
+                    if (txt.includes('mrp')) score += 3;
+                    if (txt.includes('brand code')) score += 2;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = tbl;
+                    }
+                }
+                if (!best || bestScore < 6) return [];
+                return Array.from(best.querySelectorAll('tr')).map(tr =>
+                    Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').trim())
+                );
+            """) or []
+
+            if matrix:
+                cost_lines = cost_cat.parse_print_indent_table_rows(
+                    matrix,
+                    bond_type=bond_type,
+                    indent_number=indent_num,
+                    indent_date=indent_date,
+                )
+                success = len(cost_lines) > 0
+    except Exception as e_pi:
+        print(f"   ⚠️ [printindent] Error extracting costs for {indent_num}: {e_pi}")
+    finally:
+        try:
+            for h in list(driver.window_handles):
+                if h != main_window:
+                    driver.switch_to.window(h)
+                    driver.close()
+        except Exception:
+            pass
+        try:
+            driver.switch_to.window(main_window)
+        except Exception:
+            pass
+        purge_all_modals(driver)
+
+    return cost_lines, success
+
+
+def attach_print_indent_costs(brand_lines, cost_lines):
+    """
+    Attaches authoritative Basic (Bond Billing), Ad Valorem, VAT, TPF, and Retail MRP
+    from `printindent` onto scraped `brand_lines` without altering Form-34 physical quantities.
+    """
+    if not brand_lines or not cost_lines:
+        return brand_lines
+
+    import re
+    from automation_utils import get_bottles_per_case
+
+    def _norm(val):
+        return re.sub(r'[^A-Za-z0-9]', '', str(val or "")).upper()
+
+    used = set()
+    for line in brand_lines:
+        l_name = line.get("Product Name", "")
+        l_size = cost_cat.normalize_size(line.get("Size") or line.get("Pack Size") or "")
+        match_idx = None
+
+        for idx, cl in enumerate(cost_lines):
+            if idx in used:
+                continue
+            if _norm(l_name) == _norm(cl.get("Product Name")) and (not l_size or not cl.get("Size") or l_size == cl.get("Size")):
+                match_idx = idx
+                break
+
+        if match_idx is None:
+            for idx, cl in enumerate(cost_lines):
+                if idx in used:
+                    continue
+                if brand_similarity_match(l_name, l_size, cl.get("Product Name"), cl.get("Size")):
+                    match_idx = idx
+                    break
+
+        if match_idx is None:
+            continue
+
+        used.add(match_idx)
+        cl = cost_lines[match_idx]
+        bpc = int(cl.get("bpc") or get_bottles_per_case(line.get("Pack Size"), line.get("Size"), line.get("Category")) or 12)
+        tot_bottles = float(line.get("Cases") or 0) * bpc + float(line.get("Bottles") or 0)
+        if tot_bottles <= 0:
+            tot_bottles = float(cl.get("Total Bottles") or 0)
+
+        basic_btl = float(cl.get("Basic Per Bottle") or 0.0)
+        av_btl = float(cl.get("Ad Valorem Per Bottle") or 0.0)
+        vat_btl = float(cl.get("VAT Per Bottle") or 0.0)
+        tpf_btl = float(cl.get("TPF Per Bottle") or 0.0)
+        mrp_btl = float(cl.get("Unit MRP") or 0.0)
+
+        line["Brand Code"] = cl.get("brand_code", "")
+        line["Excise Category"] = cl.get("Excise Category", "")
+        line["Product Type"] = cl.get("Product Type", "")
+        line["Size Code"] = cl.get("Size Code", "")
+        line["Pack Type"] = cl.get("Pack Type", "")
+        if not line.get("Pack Size") and cl.get("Pack Size"):
+            line["Pack Size"] = cl["Pack Size"]
+        line["Basic Per Bottle"] = round(basic_btl, 2)
+        line["Basic Per Case"] = round(basic_btl * bpc, 2)
+        line["Basic Amount"] = round(basic_btl * tot_bottles, 2)
+        line["Ad Valorem Levy"] = round(av_btl * tot_bottles, 2)
+        line["VAT Amount"] = round(vat_btl * tot_bottles, 2)
+        line["TPF Amount"] = round(tpf_btl * tot_bottles, 2)
+        line["Unit MRP"] = round(mrp_btl, 2)
+        line["True Total MRP"] = round(mrp_btl * tot_bottles, 2)
+        line["Cost Source"] = "printindent"
+
+    return brand_lines
+
+
+def _needs_cost_refresh(brand_lines, catalog, max_age_days=7):
+    """Returns True if any SKU in `brand_lines` is missing from `catalog` or older than `max_age_days`."""
+    if not catalog or not isinstance(catalog.get("skus"), dict):
+        return True
+    cutoff = (datetime.now(timezone(timedelta(hours=5, minutes=30))) - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
+    for line in (brand_lines or []):
+        entry = cost_cat.lookup_sku_cost(catalog, line.get("Product Name"), size_val=line.get("Size") or line.get("Pack Size") or "")
+        if not entry:
+            return True
+        if str(entry.get("last_seen_date") or "") < cutoff:
+            return True
+    return False
 
 def open_and_parse_form34(driver, wait, indent_num, cols):
     """
@@ -1169,15 +1452,31 @@ def load_completed_cache(target_date, lookback_days=7):
             
     return cache
 
-def scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, status_filter="Pending", lookback_days=7, completed_cache=None):
+def scrape_permits_from_stock_dispatch(
+    driver,
+    wait,
+    target_date,
+    bond_type,
+    status_filter="Pending",
+    lookback_days=7,
+    completed_cache=None,
+    cost_catalog=None,
+    scrape_print_indent=True,
+    cost_catalog_only=False,
+    harvested_indents=None,
+):
     """
     Scrapes permits from Stock Dispatch (Retailer Indent) page.
-    For completed dispatches, extracts from both Form-34 (vehicle, challan date, licensee, BL/LPL)
-    and Transport Permit modal (turnover/MRP).
-    Includes DataTables total entry validation, retry queue for dropped items,
-    and explicit extraction error tracking.
+    For completed dispatches, extracts from Form-34 (vehicle, challan date, licensee, BL/LPL),
+    Transport Permit modal (excise value), and official `printindent` sheet (exact Basic bond
+    billing price, Ad Valorem Levy, VAT, TPF, and Retail MRP per bottle/case).
+    When `cost_catalog_only=True`, harvests `printindent` SKU costs into `cost_catalog` without
+    touching any permit backup data.
     Returns: (results, success_bool, extraction_errors_count)
     """
+    if harvested_indents is None:
+        harvested_indents = set()
+    cost_updates_this_call = 0
     if lookback_days > 0:
         start_date = target_date - timedelta(days=lookback_days)
         end_date = target_date
@@ -1313,15 +1612,49 @@ def scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, sta
                         continue
                         
                     is_completed = (status_filter == "Pass Issued")
+
+                    # Dedicated Cost Catalog Harvest Mode: ONLY scrape printindent into sku_cost_catalog.json
+                    if cost_catalog_only:
+                        if indent_num and indent_num not in harvested_indents:
+                            cache_k = (indent_num or "").strip()
+                            alt_k = (permit_num or "").strip()
+                            cached_items = (completed_cache or {}).get(cache_k) or (completed_cache or {}).get(alt_k)
+                            # Skip if we already know every SKU in this indent is fresh in the catalog
+                            if cached_items and not _needs_cost_refresh(cached_items, cost_catalog, max_age_days=14):
+                                harvested_indents.add(indent_num)
+                                continue
+                            pi_lines, pi_ok = open_and_parse_print_indent(
+                                driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                            )
+                            harvested_indents.add(indent_num)
+                            if pi_ok and pi_lines and cost_catalog is not None:
+                                added = cost_cat.upsert_print_indent_lines(
+                                    cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on
+                                )
+                                cost_updates_this_call += added
+                                print(f"   💰 [Cost Harvest] {indent_num}: +{added} SKU rates (Catalog total: {len(cost_catalog.get('skus', {}))})")
+                        continue
                     
                     if is_completed:
-                        # ⚡ Fast cache check: If already scraped & verified in cache, skip browser tab cycle
+                        # ⚡ Fast cache check: If already scraped & verified in cache, skip Form-34 tab cycle
                         cache_k = (indent_num or "").strip()
                         alt_k = (permit_num or "").strip()
                         cached_items = (completed_cache or {}).get(cache_k) or (completed_cache or {}).get(alt_k)
                         if cached_items and len(cached_items) > 0:
                             if all(it.get("Product Name") and (it.get("Cases", 0) > 0 or it.get("Bottles", 0) > 0 or it.get("Total MRP", 0) > 0) for it in cached_items):
-                                print(f"   ⚡ [{i+1}/{num_rows}] Indent {indent_num or permit_num} cached ({len(cached_items)} SKUs). Skipping tab load.")
+                                # Opportunistic 1-time printindent cost catch-up if any SKU in this cached indent is missing from cost catalog
+                                if scrape_print_indent and cost_catalog is not None and indent_num and indent_num not in harvested_indents and _needs_cost_refresh(cached_items, cost_catalog, max_age_days=14):
+                                    pi_lines, pi_ok = open_and_parse_print_indent(
+                                        driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                                    )
+                                    harvested_indents.add(indent_num)
+                                    if pi_ok and pi_lines:
+                                        added = cost_cat.upsert_print_indent_lines(
+                                            cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on
+                                        )
+                                        cost_updates_this_call += added
+                                        print(f"   💰 [Cost Sync] Captured {added} SKU rates from {indent_num} (printindent)")
+                                print(f"   ⚡ [{i+1}/{num_rows}] Indent {indent_num or permit_num} cached ({len(cached_items)} SKUs). Skipping Form-34.")
                                 results.extend(cached_items)
                                 continue
 
@@ -1375,6 +1708,24 @@ def scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, sta
                             brand_lines, tot_cases, tot_bottles = recheck_permit_from_portal(
                                 driver, wait, indent_num, cols, brand_lines, tot_cases, tot_bottles
                             )
+
+                        # Official printindent cost capture (Basic Bond Billing + Ad Valorem + VAT + TPF + Unit MRP)
+                        if scrape_print_indent and extract_success and brand_lines and indent_num and indent_num not in harvested_indents:
+                            try:
+                                pi_lines, pi_ok = open_and_parse_print_indent(
+                                    driver, wait, indent_num, cols, bond_type=bond_type, indent_date=challan_date or created_on
+                                )
+                                harvested_indents.add(indent_num)
+                                if pi_ok and pi_lines:
+                                    attach_print_indent_costs(brand_lines, pi_lines)
+                                    if cost_catalog is not None:
+                                        added = cost_cat.upsert_print_indent_lines(
+                                            cost_catalog, pi_lines, indent_number=indent_num, indent_date=challan_date or created_on
+                                        )
+                                        cost_updates_this_call += added
+                                        print(f"   💰 [printindent] {indent_num}: captured {added} SKU cost lines (Basic + MRP)")
+                            except Exception as e_pi_c:
+                                print(f"   ⚠️ [printindent] Non-fatal cost capture error for {indent_num}: {e_pi_c}")
                     else:
                         # Pending permits (modal extraction from Column 1 Indent link)
                         try:
@@ -1385,6 +1736,21 @@ def scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, sta
                                 brand_lines, tot_cases, tot_bottles = recheck_permit_from_portal(
                                     driver, wait, indent_num, cols, brand_lines, tot_cases, tot_bottles
                                 )
+                            # Smart printindent cost capture for pending indents when any SKU is missing/stale in catalog
+                            if scrape_print_indent and extract_success and brand_lines and indent_num and indent_num not in harvested_indents:
+                                if _needs_cost_refresh(brand_lines, cost_catalog, max_age_days=7):
+                                    pi_lines, pi_ok = open_and_parse_print_indent(
+                                        driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                                    )
+                                    harvested_indents.add(indent_num)
+                                    if pi_ok and pi_lines:
+                                        attach_print_indent_costs(brand_lines, pi_lines)
+                                        if cost_catalog is not None:
+                                            added = cost_cat.upsert_print_indent_lines(
+                                                cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on
+                                            )
+                                            cost_updates_this_call += added
+                                            print(f"   💰 [printindent] {indent_num} (Pending): captured {added} SKU cost lines")
                         except Exception as e_link:
                             print(f"   ⚠️ Exception opening modal for indent {indent_num}: {e_link}")
                             purge_all_modals(driver)
@@ -1442,6 +1808,21 @@ def scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, sta
                                 "Application Date": created_on,
                                 "extraction_error": False
                             }
+                            if line.get("Cost Source") == "printindent":
+                                rec["Brand Code"] = line.get("Brand Code", "")
+                                rec["Excise Category"] = line.get("Excise Category", "")
+                                rec["Product Type"] = line.get("Product Type", "")
+                                rec["Size Code"] = line.get("Size Code", "")
+                                rec["Pack Type"] = line.get("Pack Type", "")
+                                rec["Basic Amount"] = line.get("Basic Amount", 0.0)
+                                rec["Basic Per Bottle"] = line.get("Basic Per Bottle", 0.0)
+                                rec["Basic Per Case"] = line.get("Basic Per Case", 0.0)
+                                rec["Ad Valorem Levy"] = line.get("Ad Valorem Levy", 0.0)
+                                rec["VAT Amount"] = line.get("VAT Amount", 0.0)
+                                rec["TPF Amount"] = line.get("TPF Amount", 0.0)
+                                rec["Unit MRP"] = line.get("Unit MRP", 0.0)
+                                rec["True Total MRP"] = line.get("True Total MRP", 0.0)
+                                rec["Cost Source"] = "printindent"
                             results.append(rec)
                             new_indent_records.append(rec)
                         if is_completed and completed_cache is not None and new_indent_records:
@@ -1639,6 +2020,13 @@ def scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, sta
                             "extraction_error": True
                         })
                         
+            # Checkpoint cost catalog atomically after each page if updated
+            if cost_catalog is not None and cost_updates_this_call > 0:
+                try:
+                    cost_cat.save_cost_catalog(automation_utils.get_data_dir(), cost_catalog)
+                except Exception as e_save_cc:
+                    print(f"   ⚠️ Non-fatal cost catalog checkpoint save error: {e_save_cc}")
+
             next_btn = get_next_page_button(driver)
             if next_btn:
                 page_num += 1
@@ -1683,14 +2071,27 @@ def ensure_active_proxy(force_refresh=False):
             
     return os.environ.get("INDIAN_PROXY")
 
-def run_scraper_for_credentials(username, password, target_date, bond_type, headless, lookback_days=7, dispatched_lookback=2, completed_cache=None):
+def run_scraper_for_credentials(
+    username,
+    password,
+    target_date,
+    bond_type,
+    headless,
+    lookback_days=7,
+    dispatched_lookback=2,
+    completed_cache=None,
+    cost_catalog=None,
+    scrape_print_indent=True,
+    cost_catalog_only=False,
+):
     """Runs scraper for a single credential user with automatic proxy rotation and retry recovery on network drop."""
-    print(f"\n🚀 Running scraper for {bond_type} ({username})...")
+    print(f"\n🚀 Running scraper for {bond_type} ({username}){' [COST HARVEST ONLY]' if cost_catalog_only else ''}...")
     
     pending_records = []
     completed_records = []
     overall_success = False
     total_extraction_errors = 0
+    harvested_indents = set()
     
     max_attempts = 2
     for attempt in range(1, max_attempts + 1):
@@ -1712,8 +2113,19 @@ def run_scraper_for_credentials(username, password, target_date, bond_type, head
                 except: pass
                 continue
                 
-            p_recs, p_ok, p_errs = scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, status_filter="Pending", lookback_days=lookback_days)
-            c_recs, c_ok, c_errs = scrape_permits_from_stock_dispatch(driver, wait, target_date, bond_type, status_filter="Pass Issued", lookback_days=dispatched_lookback, completed_cache=completed_cache)
+            p_recs, p_ok, p_errs = scrape_permits_from_stock_dispatch(
+                driver, wait, target_date, bond_type, status_filter="Pending",
+                lookback_days=lookback_days, completed_cache=completed_cache,
+                cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
+                cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents
+            )
+            c_recs, c_ok, c_errs = scrape_permits_from_stock_dispatch(
+                driver, wait, target_date, bond_type, status_filter="Pass Issued",
+                lookback_days=(lookback_days if cost_catalog_only else dispatched_lookback),
+                completed_cache=completed_cache,
+                cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
+                cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents
+            )
             
             pending_records = p_recs
             completed_records = c_recs
@@ -1731,6 +2143,39 @@ def run_scraper_for_credentials(username, password, target_date, bond_type, head
                 overall_success = False
         
     return pending_records, completed_records, overall_success, total_extraction_errors
+
+def upload_cost_catalog_to_server(catalog_data):
+    """Pushes updated sku_cost_catalog.json to Fly.io live dashboard (skipped in decoupled data-store mode unless NOTIFY_FLY=true)."""
+    if not catalog_data or not catalog_data.get("skus"):
+        return False
+    skip_fly_sync = os.environ.get("SKIP_FLY_SYNC", "").lower() in ("1", "true", "yes")
+    notify_fly = os.environ.get("NOTIFY_FLY", "").lower() in ("1", "true", "yes")
+    if skip_fly_sync and not notify_fly:
+        print("☁️ Decoupled data-store mode active (SKIP_FLY_SYNC=1): cost catalog will publish via data-store branch.")
+        return True
+
+    fly_app_url = os.environ.get("FLY_APP_URL")
+    webhook_secret = os.environ.get("WEBHOOK_SECRET") or os.environ.get("CRON_SECRET")
+    if fly_app_url and webhook_secret:
+        if not fly_app_url.startswith("http"):
+            fly_app_url = f"https://{fly_app_url}"
+        endpoint = f"{fly_app_url.rstrip('/')}/api/cost-catalog/upload"
+        for attempt in range(1, 4):
+            try:
+                headers = {
+                    "X-Cron-Secret": webhook_secret,
+                    "Authorization": f"Bearer {webhook_secret}"
+                }
+                resp = requests.post(endpoint, json={"secret": webhook_secret, "catalog": catalog_data}, headers=headers, timeout=60)
+                if resp.status_code == 200:
+                    print(f"✅ Cost catalog pushed to Fly.io successfully ({len(catalog_data.get('skus', {}))} SKUs).")
+                    return True
+                print(f"⚠️ Cost catalog push returned {resp.status_code}: {resp.text[:200]}")
+            except Exception as e_cc:
+                print(f"⚠️ Cost catalog push attempt {attempt} failed: {e_cc}")
+                if attempt < 3:
+                    time.sleep(3 * attempt)
+    return False
 
 def upload_results_to_server(reconciled_records, target_date, has_errors=False, failed_bonds=None):
     """Pushes verified scraped records to Fly.io live dashboard (skipped in decoupled data-store mode unless NOTIFY_FLY=true)."""
@@ -1796,6 +2241,12 @@ def main():
     cs_pass = config.get("CS_PASSWORD")
     
     completed_cache = load_completed_cache(target_date, lookback_days=args.lookback_days)
+    backup_dir = automation_utils.get_data_dir()
+    os.makedirs(backup_dir, exist_ok=True)
+    cost_catalog = cost_cat.load_cost_catalog(backup_dir)
+    initial_cost_count = len(cost_catalog.get("skus", {}))
+    scrape_print_indent = not args.skip_print_indent
+    print(f"💰 Loaded SKU Cost Catalog: {initial_cost_count} priced SKUs | printindent scraping: {'ON' if scrape_print_indent else 'OFF'}{' (COST HARVEST ONLY)' if args.cost_catalog_only else ''}")
     
     all_pending = []
     all_completed = []
@@ -1813,7 +2264,12 @@ def main():
         imfl_attempted = True
         if imfl_user and imfl_pass:
             ensure_active_proxy()
-            p, c, ok, errs = run_scraper_for_credentials(imfl_user, imfl_pass, target_date, "IMFL", args.headless, lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback, completed_cache=completed_cache)
+            p, c, ok, errs = run_scraper_for_credentials(
+                imfl_user, imfl_pass, target_date, "IMFL", args.headless,
+                lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
+                completed_cache=completed_cache, cost_catalog=cost_catalog,
+                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only
+            )
             all_pending.extend(p)
             all_completed.extend(c)
             total_extraction_errors += errs
@@ -1830,7 +2286,12 @@ def main():
         cs_attempted = True
         if cs_user and cs_pass:
             ensure_active_proxy()
-            p, c, ok, errs = run_scraper_for_credentials(cs_user, cs_pass, target_date, "CS", args.headless, lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback, completed_cache=completed_cache)
+            p, c, ok, errs = run_scraper_for_credentials(
+                cs_user, cs_pass, target_date, "CS", args.headless,
+                lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
+                completed_cache=completed_cache, cost_catalog=cost_catalog,
+                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only
+            )
             all_pending.extend(p)
             all_completed.extend(c)
             total_extraction_errors += errs
@@ -1842,6 +2303,20 @@ def main():
                 has_errors = True
         else:
             print("⚠️ Skipping Country Spirit: Credentials not configured.")
+
+    # Save updated SKU Cost Catalog atomically (never touches backup_permits_*.json)
+    final_cost_count = len(cost_catalog.get("skus", {}))
+    if final_cost_count > 0:
+        try:
+            saved_cc_path = cost_cat.save_cost_catalog(backup_dir, cost_catalog)
+            print(f"💰 Saved SKU Cost Catalog to {saved_cc_path} ({final_cost_count} SKUs, +{max(0, final_cost_count - initial_cost_count)} new).")
+        except Exception as e_cc_save:
+            print(f"⚠️ Failed to save SKU Cost Catalog: {e_cc_save}")
+
+    if args.cost_catalog_only:
+        upload_cost_catalog_to_server(cost_catalog)
+        print(f"\n🏁 Cost Catalog Harvest completed ({final_cost_count} priced SKUs). Zero permit backups modified.")
+        return
             
     print(f"\n📊 Raw Scraped Summary for {date_str}:")
     print(f"   Pending Permits (brand lines): {len(all_pending)}")
@@ -2023,6 +2498,8 @@ def main():
         print(f"⚠️ Cross-day backfill error: {e_cross}")
         
     upload_results_to_server(reconciled_records, target_date=target_date, has_errors=has_errors, failed_bonds=failed_bonds)
+    if final_cost_count > 0:
+        upload_cost_catalog_to_server(cost_catalog)
             
     if has_errors and not args.allow_partial:
         err_details = []

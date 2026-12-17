@@ -1,22 +1,33 @@
 import os
+import re
 import glob
 import json
+from functools import lru_cache
 from datetime import datetime, timedelta
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Set
 
-def parse_date_str(date_str: Optional[str]) -> Optional[datetime]:
-    """Parses various date string formats used in the system."""
-    if not date_str:
-        return None
-    date_str = str(date_str).strip()
-    
-    formats = ["%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y%m%d", "%d/%m/%Y"]
+_RE_TP_DATE = re.compile(r"^TP\d{4}(\d{2})(\d{2})(\d{2})")
+_RE_DIGITS = re.compile(r"\d+")
+_RE_NON_ALNUM = re.compile(r"[^A-Z0-9]")
+
+@lru_cache(maxsize=4096)
+def _parse_date_str_cached(date_str: str) -> Optional[datetime]:
+    formats = ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y%m%d", "%d/%m/%Y")
     for fmt in formats:
         try:
             return datetime.strptime(date_str, fmt)
         except ValueError:
             continue
     return None
+
+def parse_date_str(date_str: Optional[str]) -> Optional[datetime]:
+    """Parses various date string formats used in the system."""
+    if not date_str:
+        return None
+    s = str(date_str).strip()
+    if not s:
+        return None
+    return _parse_date_str_cached(s)
 
 def get_record_effective_date_key(item: Dict[str, Any], default_date_key: Optional[str] = None) -> str:
     """
@@ -27,18 +38,17 @@ def get_record_effective_date_key(item: Dict[str, Any], default_date_key: Option
     3. Record Date field
     4. default_date_key fallback
     """
-    import re
     # 1. Challan Date (e.g. 16-Oct-2026, 16-10-2026, 2026-10-16)
-    ch_raw = str(item.get("Challan Date") or "").strip()
+    ch_raw = item.get("Challan Date")
     if ch_raw:
         dt = parse_date_str(ch_raw)
         if dt:
             return dt.strftime("%Y%m%d")
 
     # 2. Transit Pass embedded date (e.g. TP309716102600293 -> 16-10-2026 -> 20261016)
-    tp_raw = str(item.get("Transit Pass") or "").strip()
+    tp_raw = item.get("Transit Pass")
     if tp_raw:
-        m = re.match(r"^TP\d{4}(\d{2})(\d{2})(\d{2})", tp_raw)
+        m = _RE_TP_DATE.match(str(tp_raw).strip())
         if m:
             dd, mm, yy = m.groups()
             try:
@@ -48,7 +58,7 @@ def get_record_effective_date_key(item: Dict[str, Any], default_date_key: Option
                 pass
 
     # 3. Record Date field
-    rec_date = str(item.get("Date") or "").strip()
+    rec_date = item.get("Date")
     if rec_date:
         dt = parse_date_str(rec_date)
         if dt:
@@ -70,22 +80,26 @@ def normalize_key(val: Any) -> str:
     """Normalizes string keys for consistent matching."""
     return str(val or "").strip().upper()
 
+@lru_cache(maxsize=1024)
+def _normalize_size_str(s: str) -> str:
+    m = _RE_DIGITS.search(s)
+    return m.group(0) if m else s.strip()
+
 def normalize_size(size_val: Any) -> str:
     """Extracts base volume in ml from size string for unified SKU matching."""
     if not size_val:
         return ""
-    import re
-    digits = re.findall(r'\d+', str(size_val))
-    return digits[0] if digits else str(size_val).strip()
+    return _normalize_size_str(str(size_val))
+
+@lru_cache(maxsize=4096)
+def _normalize_brand_key_str(s: str) -> str:
+    return _RE_NON_ALNUM.sub("", s.upper().strip())
 
 def normalize_brand_key(name: Any) -> str:
     """Normalizes brand names by removing punctuation and whitespace without stripping distinctive product words."""
     if not name:
         return ""
-    import re
-    raw = str(name).upper().strip()
-    # Normalize symbols like backticks, apostrophes, dashes, slashes, periods
-    return re.sub(r'[^A-Z0-9]', '', raw)
+    return _normalize_brand_key_str(str(name))
 
 def get_unique_permit_key(item: Dict[str, Any]) -> str:
     """Generates a composite unique key for an indent/permit row."""
@@ -157,7 +171,8 @@ def reconcile_permits(
     current_records: List[Dict[str, Any]],
     target_date_input: Any,
     config_dir: str,
-    lookback_days: int = 7
+    lookback_days: int = 7,
+    precomputed_completed_indents: Optional[Set[str]] = None
 ) -> List[Dict[str, Any]]:
     """
     Reconciles permit records for target_date against past historical backups (up to lookback_days).
@@ -201,7 +216,9 @@ def reconcile_permits(
             all_completed_indents.add(get_unique_indent_id(item))
             
     # Pre-collect all indent IDs that have been completed in ANY backup in config_dir (past, current, or future)
-    if os.path.exists(config_dir):
+    if precomputed_completed_indents is not None:
+        all_completed_indents.update(precomputed_completed_indents)
+    elif os.path.exists(config_dir):
         for bf in glob.glob(os.path.join(config_dir, "backup_permits_*.json")):
             if "latest.json" in bf:
                 continue

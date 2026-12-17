@@ -97,10 +97,20 @@ const AppExports = {
    * Multi-Tab Excel Workbook Export using SheetJS (Fix 12 & Fix 34)
    */
   async exportMultiSheetExcel() {
-    const data = AppState.movementData;
+    let data = AppState.movementData;
     if (!data) {
       AppUtils.showToast('No active data loaded to export', 'warning');
       return;
+    }
+
+    if (data.permits_omitted && typeof AppAPI !== 'undefined' && AppAPI.ensurePermitsLoaded) {
+      AppUtils.showToast('Loading indent register for Excel export...', 'info');
+      try {
+        await AppAPI.ensurePermitsLoaded();
+        data = AppState.movementData || data;
+      } catch (err) {
+        AppUtils.showToast('Could not load indent register for Tab 5', 'warning');
+      }
     }
 
     if (typeof XLSX === 'undefined') {

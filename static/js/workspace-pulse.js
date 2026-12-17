@@ -93,6 +93,13 @@ const WorkspacePulse = {
             <span class="sep-dot">•</span>
             <span>Pending: ${AppUtils.formatCurrencyINR(displayPendingMRP, true)}</span>
           </div>
+          ${(catFilter === 'ALL' && Number(s.bond_basic_total || 0) > 0) ? `
+            <div class="kpi-subtitle" style="margin-top:3px;">
+              <span style="color:var(--accent-amber);font-weight:600;">Bond Basic: ${AppUtils.formatCurrencyINR(s.bond_basic_total, true)}</span>
+              <span class="sep-dot">•</span>
+              <span>${Number(s.cost_coverage_pct || 0).toFixed(0)}% costed</span>
+            </div>
+          ` : ''}
         </div>
 
         <!-- Card 3: Bond Indents & Pipeline -->
@@ -398,12 +405,14 @@ const WorkspacePulse = {
                     <tr><td colspan="5" style="text-align:center;padding:2rem;color:var(--text-muted);">No brand activity</td></tr>
                   ` : topBrands.map((b, i) => {
                     const barW = Math.max(4, Math.round((b.dispatched_cases / maxBrandCases) * 100));
+                    const varCount = (b.variant_breakdown && b.variant_breakdown.length) || b.variant_count || 1;
+                    const varPill = varCount > 1 ? `<span class="brand-variant-pill" title="Combines ${varCount} Assam Excise portal variants">${varCount} variants</span>` : '';
                     return `
                       <tr data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}" style="cursor:pointer;">
                         <td class="rank-num">${i + 1}</td>
                         <td class="brand-cell">
                           <div class="brand-name-main">${AppUtils.escapeHtml(b.name)}</div>
-                          <div class="brand-cat-meta">${AppComponents.renderCategoryBadge(b.category)}</div>
+                          <div class="brand-cat-meta">${AppComponents.renderCategoryBadge(b.category)}${varPill}</div>
                         </td>
                         <td class="cell-num" style="text-align:right;font-weight:700;">${AppUtils.formatNumber(b.dispatched_cases)}</td>
                         <td>
@@ -423,13 +432,15 @@ const WorkspacePulse = {
                 <div style="text-align:center;padding:2rem;color:var(--text-muted);font-size:0.82rem;">No brand activity</div>
               ` : topBrands.map((b, i) => {
                 const barW = Math.max(4, Math.round((b.dispatched_cases / maxBrandCases) * 100));
+                const varCount = (b.variant_breakdown && b.variant_breakdown.length) || b.variant_count || 1;
+                const varPill = varCount > 1 ? `<span class="brand-variant-pill">${varCount} var</span>` : '';
                 return `
                   <div class="ranked-list-row" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}">
                     <span class="ranked-list-idx">${String(i + 1).padStart(2, '0')}</span>
                     <div class="ranked-list-main">
                       <div class="ranked-list-title">${AppUtils.escapeHtml(b.name)}</div>
                       <div class="ranked-list-meta-row">
-                        ${AppComponents.renderCategoryBadge(b.category)}
+                        ${AppComponents.renderCategoryBadge(b.category)}${varPill}
                         <div class="ranked-list-bar"><div class="bar-fill" style="width:${barW}%;"></div></div>
                       </div>
                     </div>

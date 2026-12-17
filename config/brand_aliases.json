@@ -1,0 +1,14 @@
+{
+  "_comment": "Curated Excise Brand Family groupings (read-time analytics rollup only; raw backup JSONs are never mutated).",
+  "families": {
+    "TUBORG STRONG BEER": [
+      "TUBORG STRONG BEER",
+      "TUBORG STRONG PREMIUM MALT BEER",
+      "TUBORG STRONG SUPREME PREMIUM BEER"
+    ],
+    "CARLSBERG ELEPHANT STRONG BEER": [
+      "CARLSBERG ELEPHANT STRONG SUPER PREMIUM BEER",
+      "CARLSBERG PREMIUM ELEPHANT STRONG BEER"
+    ]
+  }
+}

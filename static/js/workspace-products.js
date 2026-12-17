@@ -35,7 +35,10 @@ const WorkspaceProducts = {
       brands = brands.filter(b => b.category === catFilter);
     }
     if (query) {
-      brands = brands.filter(b => b.name.toLowerCase().includes(query));
+      brands = brands.filter(b =>
+        b.name.toLowerCase().includes(query) ||
+        (Array.isArray(b.raw_names) && b.raw_names.some(rn => String(rn || '').toLowerCase().includes(query)))
+      );
     }
 
     const sortCol = AppState.productSortCol || 'dispatched_cases';
@@ -78,11 +81,17 @@ const WorkspaceProducts = {
     }
 
     const subView = AppState.productSubView || 'brands';
+    const costCnt = (AppState.costCatalogData && AppState.costCatalogData.summary)
+      ? AppState.costCatalogData.summary.total_skus
+      : null;
 
     const subnavHTML = `
       <div class="segmented-subnav">
         <button class="seg-btn ${subView === 'brands' ? 'active' : ''}" data-action="subview" data-sub="brands">
           Brand & SKU Matrix
+        </button>
+        <button class="seg-btn ${subView === 'costing' ? 'active' : ''}" data-action="subview" data-sub="costing">
+          Costing &amp; Rates${costCnt !== null ? ` (${costCnt})` : ''}
         </button>
         <button class="seg-btn ${subView === 'packs' ? 'active' : ''}" data-action="subview" data-sub="packs">
           Pack-Size Architecture
@@ -96,6 +105,8 @@ const WorkspaceProducts = {
     let contentHTML = '';
     if (subView === 'brands') {
       contentHTML = this.renderBrandMatrixShell(data);
+    } else if (subView === 'costing') {
+      contentHTML = this.renderCostingShell();
     } else if (subView === 'packs') {
       contentHTML = this.renderPackSizeMatrix({ ...data, pack_sizes_full: filteredPacks });
     } else {
@@ -110,6 +121,8 @@ const WorkspaceProducts = {
 
     if (subView === 'brands') {
       this.renderBrandMatrixResults(data);
+    } else if (subView === 'costing') {
+      this.ensureAndRenderCosting();
     }
   },
 
@@ -189,6 +202,7 @@ const WorkspaceProducts = {
                   <div class="mobile-card-title">${AppUtils.escapeHtml(b.name)}</div>
                   <div class="mobile-card-meta">
                     ${AppComponents.renderCategoryBadge(b.category)}
+                    ${((b.variant_breakdown && b.variant_breakdown.length) || b.variant_count || 1) > 1 ? `<span class="brand-variant-pill">${(b.variant_breakdown && b.variant_breakdown.length) || b.variant_count} variants</span>` : ''}
                     <span class="mobile-card-share">${b.share_pct}% share</span>
                   </div>
                 </div>
@@ -286,10 +300,13 @@ const WorkspaceProducts = {
                     <td class="num-tabular" style="color:var(--text-muted);font-size:0.75rem;">${idx + 1}</td>
                     <td style="font-weight:600;">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                        <a href="#" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}" class="table-entity-link">
-                          ${AppUtils.escapeHtml(b.name)}
-                        </a>
-                        <button class="action-btn" style="padding:1px 6px;font-size:0.7rem;" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" title="View indents containing this brand">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
+                          <a href="#" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}" class="table-entity-link">
+                            ${AppUtils.escapeHtml(b.name)}
+                          </a>
+                          ${((b.variant_breakdown && b.variant_breakdown.length) || b.variant_count || 1) > 1 ? `<span class="brand-variant-pill" title="Combines ${(b.variant_breakdown && b.variant_breakdown.length) || b.variant_count} Assam Excise portal variants">${(b.variant_breakdown && b.variant_breakdown.length) || b.variant_count} variants</span>` : ''}
+                        </div>
+                        <button class="action-btn" style="padding:1px 6px;font-size:0.7rem;flex-shrink:0;" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" title="View indents containing this brand">
                           Indents →
                         </button>
                       </div>
@@ -358,6 +375,8 @@ const WorkspaceProducts = {
   renderInlineBrandDetails(b, isMobile = false, colspan = 11) {
     const packs = b.pack_breakdown || {};
     const buyers = b.top_buyers || [];
+    const variants = Array.isArray(b.variant_breakdown) ? b.variant_breakdown : [];
+    const hasMultiVariants = variants.length > 1;
 
     if (isMobile) {
       const packEntries = Object.entries(packs);
@@ -392,6 +411,32 @@ const WorkspaceProducts = {
               `;
             }).join('')}
           </div>
+
+          ${hasMultiVariants ? `
+            <div class="mobile-sku-expansion-header" style="border-top:1px solid var(--border-hairline);">
+              <div class="mobile-sku-expansion-meta">
+                <span class="nested-section-title" style="margin:0;">Excise Portal Variants</span>
+                <span class="mobile-sku-count num-tabular">${variants.length}</span>
+              </div>
+            </div>
+            <div class="mobile-sku-list">
+              ${variants.map(v => `
+                <div class="mobile-sku-row">
+                  <div class="mobile-sku-main">
+                    <div class="mobile-sku-name" style="font-size:0.74rem;">${AppUtils.escapeHtml(v.name)}</div>
+                    <div class="mobile-sku-tags" style="margin-top:2px;">
+                      ${(v.packs || []).map(pk => `<span class="pack-pill pack-pill-xs">${AppUtils.escapeHtml(pk)}</span>`).join('')}
+                      ${(v.pending_cases || 0) > 0 ? `<span class="brand-pack-pending num-tabular">+${AppUtils.formatNumber(v.pending_cases)} pend</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="mobile-sku-metrics">
+                    <div class="mobile-sku-cases num-tabular">${AppUtils.formatNumber(v.dispatched_cases)} <span class="unit">cs</span></div>
+                    <div class="mobile-sku-mrp num-tabular">${AppUtils.formatCurrencyINR(v.mrp)}</div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
 
           <div class="mobile-sku-expansion-header" style="border-top:1px solid var(--border-hairline);">
             <div class="mobile-sku-expansion-meta">
@@ -445,6 +490,35 @@ const WorkspaceProducts = {
                 `).join('')}
               </tbody>
             </table>
+
+            ${hasMultiVariants ? `
+              <div class="nested-section-title" style="margin-top:1rem;display:flex;align-items:center;gap:0.5rem;">
+                <span>Excise Portal Variants (${variants.length})</span>
+                <span class="brand-variant-tag">${b.is_family ? 'Brand Family' : 'Portal Spellings'}</span>
+              </div>
+              <table class="mini-data-table">
+                <thead>
+                  <tr>
+                    <th>Portal SKU Name</th>
+                    <th>Packs</th>
+                    <th style="text-align:right;">Dispatched</th>
+                    <th style="text-align:right;">Pending</th>
+                    <th style="text-align:right;">MRP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${variants.map(v => `
+                    <tr>
+                      <td style="font-weight:600;font-size:0.74rem;">${AppUtils.escapeHtml(v.name)}</td>
+                      <td>${(v.packs || []).map(pk => `<span class="pack-pill pack-pill-xs">${AppUtils.escapeHtml(pk)}</span>`).join(' ')}</td>
+                      <td class="cell-num" style="text-align:right;font-weight:600;">${AppUtils.formatNumber(v.dispatched_cases)} cs</td>
+                      <td class="cell-num" style="text-align:right;color:${(v.pending_cases || 0) > 0 ? 'var(--status-warning)' : 'var(--text-muted)'};">${(v.pending_cases || 0) > 0 ? AppUtils.formatNumber(v.pending_cases) + ' cs' : '—'}</td>
+                      <td class="cell-num" style="text-align:right;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(v.mrp)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            ` : ''}
           </div>
 
           <div>
@@ -691,6 +765,50 @@ const WorkspaceProducts = {
         AppUtils.copyToClipboard(text, 'Warehouse floor pick-list copied');
       } else if (action === 'print-picklist') {
         window.print();
+      } else if (action === 'cost-unit-mode') {
+        AppState.costUnitMode = target.dataset.unit || 'bottle';
+        WorkspaceProducts.renderCostingResults();
+      } else if (action === 'cost-toggle-unpriced') {
+        AppState.costShowUnpriced = !AppState.costShowUnpriced;
+        WorkspaceProducts.renderCostingResults();
+      } else if (action === 'cost-sort') {
+        const col = target.dataset.col;
+        if (AppState.costSortCol === col) {
+          AppState.costSortDir = AppState.costSortDir === 'desc' ? 'asc' : 'desc';
+        } else {
+          AppState.costSortCol = col;
+          AppState.costSortDir = 'desc';
+        }
+        WorkspaceProducts.renderCostingResults();
+      } else if (action === 'cost-clear-search') {
+        AppState.costSearchQuery = '';
+        const inp = document.getElementById('cost-search-input');
+        if (inp) {
+          inp.value = '';
+          const wrap = inp.closest('.search-box-wrap');
+          if (wrap) wrap.classList.remove('has-value');
+          inp.focus();
+        }
+        WorkspaceProducts.renderCostingResults();
+      } else if (action === 'cost-inspect') {
+        WorkspaceProducts.inspectCostSku(target.dataset.sku);
+      } else if (action === 'cost-open-add') {
+        WorkspaceProducts.openCostEditModal(null);
+      } else if (action === 'cost-open-edit') {
+        WorkspaceProducts.openCostEditModal(target.dataset.sku || null, target.dataset.unpriced === '1');
+      } else if (action === 'cost-export-csv') {
+        WorkspaceProducts.exportCostCatalogCSV();
+      } else if (action === 'cost-harvest') {
+        WorkspaceProducts.triggerPortalCostHarvest(target);
+      } else if (action === 'cost-refresh') {
+        WorkspaceProducts.ensureAndRenderCosting(true);
+      }
+    });
+
+    container.addEventListener('change', (e) => {
+      if (e.target.id === 'cost-pack-filter') {
+        AppState.costPackFilter = e.target.value || 'ALL';
+        WorkspaceProducts.renderCostingResults();
       }
     });
 
@@ -706,8 +824,786 @@ const WorkspaceProducts = {
         WorkspaceProducts._debounceTimer = setTimeout(() => {
           WorkspaceProducts.renderBrandMatrixResults();
         }, 150);
+      } else if (e.target.id === 'cost-search-input') {
+        AppState.costSearchQuery = e.target.value;
+        const wrap = e.target.closest('.search-box-wrap');
+        if (wrap) {
+          wrap.classList.toggle('has-value', Boolean(e.target.value));
+        }
+        clearTimeout(WorkspaceProducts._debounceTimer);
+        WorkspaceProducts._debounceTimer = setTimeout(() => {
+          WorkspaceProducts.renderCostingResults();
+        }, 120);
       }
     });
+  },
+
+  // =========================================================================
+  // AUTHORITATIVE COSTING & RATES VIEW (printindent Basic Bond Billing + MRP)
+  // =========================================================================
+  renderCostingShell() {
+    return `
+      <div id="costing-workspace-root">
+        <div id="costing-kpi-strip"></div>
+        <div class="cost-command-bar">
+          <div class="search-box-wrap ${AppState.costSearchQuery ? 'has-value' : ''}" style="flex:1;min-width:210px;">
+            <svg class="search-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input
+              type="search"
+              id="cost-search-input"
+              class="search-input"
+              placeholder="Search brand, code (e.g. 1534), pack..."
+              value="${AppUtils.escapeHtml(AppState.costSearchQuery || '')}"
+            />
+            <button type="button" class="search-clear-btn" data-action="cost-clear-search" aria-label="Clear">✕</button>
+          </div>
+
+          <div class="cost-toolbar-controls">
+            <div class="cost-unit-toggle" role="tablist" aria-label="Costing unit">
+              <button type="button" class="cost-unit-btn ${(AppState.costUnitMode || 'bottle') === 'bottle' ? 'active' : ''}" data-action="cost-unit-mode" data-unit="bottle">Per Bottle</button>
+              <button type="button" class="cost-unit-btn ${AppState.costUnitMode === 'case' ? 'active' : ''}" data-action="cost-unit-mode" data-unit="case">Per Case</button>
+            </div>
+            <select id="cost-pack-filter" class="trucks-toolbar-select" aria-label="Filter by pack size">
+              <option value="ALL">All Packs</option>
+            </select>
+            <button type="button" id="cost-unpriced-toggle-btn" class="action-btn ${AppState.costShowUnpriced ? 'active' : ''}" data-action="cost-toggle-unpriced">
+              Missing Costs
+            </button>
+            <button type="button" class="action-btn" data-action="cost-export-csv" title="Download full Costing Sheet CSV">CSV</button>
+            <button type="button" class="action-btn" data-action="cost-refresh" title="Pull latest harvested costs from cloud data-store">Sync</button>
+            <button type="button" class="action-btn" data-action="cost-harvest" title="Harvest printindent Basic & MRP from Assam Excise Portal without touching backups">Harvest Costs</button>
+            <button type="button" class="action-btn" data-action="cost-open-add" style="background:var(--accent-amber);color:#090B10;font-weight:700;border:none;">+ Add Rate</button>
+          </div>
+        </div>
+        <div id="costing-results-container"></div>
+      </div>
+    `;
+  },
+
+  async ensureAndRenderCosting(force = false) {
+    const resEl = document.getElementById('costing-results-container');
+    if (resEl && (!AppState.costCatalogData || force)) {
+      resEl.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+        ? AppComponents.renderSkeleton('table')
+        : `<div style="text-align:center;padding:3rem;color:var(--text-muted);">Loading Cost Catalog…</div>`;
+    }
+    try {
+      await AppAPI.fetchCostCatalog(force);
+      this.renderCostingResults();
+    } catch (err) {
+      if (resEl) {
+        resEl.innerHTML = `<div class="surface-panel" style="padding:2rem;text-align:center;color:var(--status-danger);">Failed to load cost catalog: ${AppUtils.escapeHtml(err.message)}</div>`;
+      }
+    }
+  },
+
+  renderCostSortInd(col) {
+    if (AppState.costSortCol !== col) return `<span class="sort-icon-neutral">↕</span>`;
+    return `<span class="sort-icon-active">${AppState.costSortDir === 'desc' ? '↓' : '↑'}</span>`;
+  },
+
+  renderCostingResults() {
+    const kpiEl = document.getElementById('costing-kpi-strip');
+    const resEl = document.getElementById('costing-results-container');
+    const packSel = document.getElementById('cost-pack-filter');
+    const unpricedBtn = document.getElementById('cost-unpriced-toggle-btn');
+    if (!resEl) return;
+
+    const catalog = AppState.costCatalogData;
+    if (!catalog) return;
+
+    const unitMode = AppState.costUnitMode || 'bottle';
+    const isCase = unitMode === 'case';
+    const catFilter = AppState.categoryFilter || 'ALL';
+    const q = (AppState.costSearchQuery || '').trim().toLowerCase();
+    const packFilter = AppState.costPackFilter || 'ALL';
+    const sum = catalog.summary || {};
+
+    // Update toggle button states
+    document.querySelectorAll('.cost-unit-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.unit === unitMode);
+    });
+    if (unpricedBtn) {
+      const unpCount = (catalog.unpriced_active_skus || []).length;
+      unpricedBtn.classList.toggle('active', Boolean(AppState.costShowUnpriced));
+      unpricedBtn.textContent = AppState.costShowUnpriced
+        ? `Showing Missing (${unpCount})`
+        : `Missing Costs (${unpCount})`;
+    }
+
+    // Populate pack filter options dynamically
+    const allItems = catalog.items || [];
+    if (packSel) {
+      const packs = [...new Set(allItems.map(it => it.pack_size).filter(Boolean))].sort();
+      const curVal = packFilter;
+      packSel.innerHTML = `<option value="ALL">All Packs (${packs.length})</option>` +
+        packs.map(p => `<option value="${AppUtils.escapeHtml(p)}" ${curVal === p ? 'selected' : ''}>${AppUtils.escapeHtml(p)}</option>`).join('');
+    }
+
+    // Render 4 Executive KPI Cards
+    if (kpiEl) {
+      const avgBasic = isCase
+        ? (allItems.length ? allItems.reduce((s, x) => s + Number(x.basic_per_case || 0), 0) / allItems.length : 0)
+        : Number(sum.avg_basic_per_bottle || 0);
+      const avgMrp = isCase
+        ? (allItems.length ? allItems.reduce((s, x) => s + Number(x.mrp_per_case || 0), 0) / allItems.length : 0)
+        : Number(sum.avg_mrp_per_bottle || 0);
+
+      kpiEl.innerHTML = `
+        <div class="kpi-grid-4" style="margin-bottom:1rem;">
+          <div class="kpi-surface-card">
+            <div class="kpi-header">
+              <span class="kpi-title">Priced SKUs</span>
+              <span class="badge-subtle num-tabular">${Number(sum.coverage_pct || 0).toFixed(0)}% 30d cov</span>
+            </div>
+            <div class="kpi-value-row">
+              <span class="kpi-value num-tabular">${AppUtils.formatInteger(sum.total_skus || 0)}</span>
+              <span class="kpi-unit">SKUs</span>
+            </div>
+            <div class="kpi-subtitle">
+              <span>IMFL ${sum.imfl_count || 0} · Beer ${sum.beer_count || 0} · CS ${sum.cs_count || 0}</span>
+            </div>
+          </div>
+
+          <div class="kpi-surface-card">
+            <div class="kpi-header">
+              <span class="kpi-title">Avg Bond Billing (Basic)</span>
+              <span class="badge-subtle">${isCase ? '/ Case' : '/ Bottle'}</span>
+            </div>
+            <div class="kpi-value-row">
+              <span class="kpi-value num-tabular" style="color:var(--accent-amber);">₹${AppUtils.formatNumber(avgBasic, 2)}</span>
+            </div>
+            <div class="kpi-subtitle">
+              <span>Ex-bond basic billing price (Basic ÷ bottles)</span>
+            </div>
+          </div>
+
+          <div class="kpi-surface-card">
+            <div class="kpi-header">
+              <span class="kpi-title">Avg Retail MRP</span>
+              <span class="badge-subtle">${isCase ? '/ Case' : '/ Bottle'}</span>
+            </div>
+            <div class="kpi-value-row">
+              <span class="kpi-value num-tabular" style="color:var(--status-success);">₹${AppUtils.formatNumber(avgMrp, 2)}</span>
+            </div>
+            <div class="kpi-subtitle">
+              <span>Official consumer MRP from printindent</span>
+            </div>
+          </div>
+
+          <div class="kpi-surface-card">
+            <div class="kpi-header">
+              <span class="kpi-title">Excise Tax Share</span>
+              ${sum.price_changes_count > 0 ? `<span class="badge-subtle">${sum.price_changes_count} revised</span>` : `<span class="badge-subtle">Ad Val + VAT + TPF</span>`}
+            </div>
+            <div class="kpi-value-row">
+              <span class="kpi-value num-tabular">${Number(sum.avg_tax_share_pct || 0).toFixed(1)}%</span>
+              <span class="kpi-unit">of MRP</span>
+            </div>
+            <div class="kpi-subtitle">
+              <span>${sum.unpriced_active_count > 0 ? `${sum.unpriced_active_count} active SKUs awaiting harvest` : 'All active SKUs costed'}</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Mode B: Show Unpriced Active SKUs (from last 30 days)
+    if (AppState.costShowUnpriced) {
+      let unp = (catalog.unpriced_active_skus || []).filter(u => {
+        if (catFilter !== 'ALL' && u.category !== catFilter) return false;
+        if (packFilter !== 'ALL' && u.pack_size !== packFilter) return false;
+        if (q && !(`${u.product_name} ${u.pack_size} ${u.sample_indent}`).toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      if (!unp.length) {
+        resEl.innerHTML = `<div class="surface-panel">${AppComponents.renderEmptyState('All matching active SKUs are costed', 'Every active SKU in this filter already has Basic & MRP pricing.', false)}</div>`;
+        return;
+      }
+
+      const mobUnp = `
+        <div class="mobile-cards-view">
+          ${unp.map(u => `
+            <div class="mobile-entity-card">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div style="min-width:0;">
+                  <div class="mobile-card-title">${AppUtils.escapeHtml(u.product_name)}</div>
+                  <div class="mobile-card-meta" style="margin-top:4px;">
+                    ${AppComponents.renderCategoryBadge(u.category)}
+                    <span class="pack-pill pack-pill-xs">${AppUtils.escapeHtml(u.pack_size || u.size_ml)}</span>
+                    <span class="num-tabular" style="font-size:0.74rem;color:var(--text-muted);">${AppUtils.formatNumber(u.volume_30d_cases)} cs (30d)</span>
+                  </div>
+                </div>
+                <button type="button" class="action-btn" data-action="cost-open-edit" data-sku="${AppUtils.escapeHtml(u.sku_key)}" data-unpriced="1" style="background:var(--accent-amber);color:#090B10;font-weight:700;border:none;padding:5px 10px;font-size:0.74rem;">+ Set Rate</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+
+      const deskUnp = `
+        <div class="data-table-container desktop-table-view">
+          <div class="data-table-wrapper">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Brand / SKU (Active in Last 30d, Awaiting Print-Indent Cost)</th>
+                  <th>Category</th>
+                  <th>Pack</th>
+                  <th style="text-align:right;">30d Volume</th>
+                  <th>Sample Indent</th>
+                  <th style="text-align:right;">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${unp.map(u => `
+                  <tr>
+                    <td style="font-weight:600;">${AppUtils.escapeHtml(u.product_name)}</td>
+                    <td>${AppComponents.renderCategoryBadge(u.category)}</td>
+                    <td><span class="pack-pill">${AppUtils.escapeHtml(u.pack_size || u.size_ml)}</span></td>
+                    <td class="cell-num" style="text-align:right;font-weight:700;">${AppUtils.formatNumber(u.volume_30d_cases)} cs</td>
+                    <td class="num-tabular" style="font-size:0.78rem;color:var(--text-muted);">${AppUtils.escapeHtml(u.sample_indent || '—')}</td>
+                    <td style="text-align:right;">
+                      <button type="button" class="action-btn" data-action="cost-open-edit" data-sku="${AppUtils.escapeHtml(u.sku_key)}" data-unpriced="1" style="padding:3px 10px;font-size:0.74rem;font-weight:700;">+ Set Cost</button>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+      resEl.innerHTML = mobUnp + deskUnp;
+      return;
+    }
+
+    // Mode A: Priced Master Costing Sheet
+    let filtered = allItems.filter(it => {
+      if (catFilter !== 'ALL' && it.category !== catFilter) return false;
+      if (packFilter !== 'ALL' && it.pack_size !== packFilter) return false;
+      if (q) {
+        const hay = `${it.product_name} ${it.canonical_brand} ${it.brand_code} ${it.pack_size} ${it.excise_category} ${it.product_type}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const sortCol = AppState.costSortCol || 'volume_30d_cases';
+    const mult = (AppState.costSortDir === 'asc') ? 1 : -1;
+    filtered.sort((a, b) => {
+      const va = a[sortCol];
+      const vb = b[sortCol];
+      if (typeof va === 'string' || typeof vb === 'string') {
+        return String(va || '').localeCompare(String(vb || '')) * mult;
+      }
+      return (Number(va || 0) - Number(vb || 0)) * mult;
+    });
+
+    if (!filtered.length) {
+      resEl.innerHTML = `<div class="surface-panel">${AppComponents.renderEmptyState(
+        'No priced SKUs match your filters',
+        'Click "Harvest Costs" to scrape official printindent costs from the Assam Excise portal, or click "+ Add Rate" to enter one.',
+        Boolean(q || packFilter !== 'ALL' || catFilter !== 'ALL')
+      )}</div>`;
+      return;
+    }
+
+    const fmtRs = (v) => `₹${AppUtils.formatNumber(v || 0, 2)}`;
+    const basicKey = isCase ? 'basic_per_case' : 'basic_per_bottle';
+    const avKey = isCase ? 'ad_valorem_per_case' : 'ad_valorem_per_bottle';
+    const vatKey = isCase ? 'vat_per_case' : 'vat_per_bottle';
+    const tpfKey = isCase ? 'tpf_per_case' : 'tpf_per_bottle';
+    const landedKey = isCase ? 'landed_per_case' : 'landed_per_bottle';
+    const mrpKey = isCase ? 'mrp_per_case' : 'mrp_per_bottle';
+
+    const mobileCardsHTML = `
+      <div class="mobile-cards-view">
+        ${filtered.map(it => {
+          const bpc = it.bpc || 12;
+          const marginVal = isCase ? (Number(it.retail_margin_per_bottle || 0) * bpc) : Number(it.retail_margin_per_bottle || 0);
+          return `
+            <div class="mobile-entity-card cost-mob-card" data-action="cost-inspect" data-sku="${AppUtils.escapeHtml(it.sku_key)}" style="cursor:pointer;">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div style="min-width:0;flex:1;">
+                  <div class="mobile-card-title">${AppUtils.escapeHtml(it.product_name)}</div>
+                  <div class="mobile-card-meta" style="margin-top:4px;">
+                    ${it.brand_code ? `<span class="cost-code-pill num-tabular">#${AppUtils.escapeHtml(it.brand_code)}</span>` : ''}
+                    <span class="pack-pill pack-pill-xs">${AppUtils.escapeHtml(it.pack_size || it.size_ml)}</span>
+                    ${AppComponents.renderCategoryBadge(it.category)}
+                    ${it.product_type ? `<span class="cost-type-tag">${AppUtils.escapeHtml(it.product_type)}</span>` : ''}
+                  </div>
+                </div>
+                <div class="num-tabular" style="text-align:right;flex-shrink:0;">
+                  <div style="font-size:0.68rem;text-transform:uppercase;color:var(--text-muted);font-weight:700;">Bond Basic</div>
+                  <div style="font-size:1.05rem;font-weight:800;color:var(--accent-amber);">${fmtRs(it[basicKey])}</div>
+                  <div style="font-size:0.72rem;color:var(--status-success);font-weight:700;">MRP ${fmtRs(it[mrpKey])}</div>
+                </div>
+              </div>
+              <div class="cost-mob-grid num-tabular">
+                <div><span>Ad Val</span><strong>${fmtRs(it[avKey])}</strong></div>
+                <div><span>VAT</span><strong>${fmtRs(it[vatKey])}</strong></div>
+                <div><span>TPF</span><strong>${fmtRs(it[tpfKey])}</strong></div>
+                <div><span>Landed</span><strong>${fmtRs(it[landedKey])}</strong></div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;padding-top:6px;border-top:1px solid var(--border-hairline);font-size:0.73rem;color:var(--text-muted);">
+                <span>Margin: <strong style="color:var(--text-primary);">${fmtRs(marginVal)} (${Number(it.retail_margin_pct || 0).toFixed(1)}%)</strong></span>
+                <span class="num-tabular">${it.volume_30d_cases > 0 ? `${AppUtils.formatNumber(it.volume_30d_cases)} cs (30d)` : (it.last_seen_date || '')}</span>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    const tableHTML = `
+      <div class="data-table-container desktop-table-view">
+        <div class="data-table-wrapper">
+          <table class="data-table cost-master-table">
+            <thead>
+              <tr>
+                <th class="th-sortable" data-action="cost-sort" data-col="product_name">Brand &amp; Code ${this.renderCostSortInd('product_name')}</th>
+                <th>Pack</th>
+                <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="${basicKey}" title="Bond billing price (Basic ÷ bottles${isCase ? ' × BPC' : ''})">
+                  Bond Basic (${isCase ? '/cs' : '/btl'}) ${this.renderCostSortInd(basicKey)}
+                </th>
+                <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="${avKey}">Ad Valorem ${this.renderCostSortInd(avKey)}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="${vatKey}">VAT ${this.renderCostSortInd(vatKey)}</th>
+                <th style="text-align:right;">TPF</th>
+                <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="${landedKey}" title="Basic + Ad Valorem + VAT + TPF">Landed ${this.renderCostSortInd(landedKey)}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="${mrpKey}">Retail MRP (${isCase ? '/cs' : '/btl'}) ${this.renderCostSortInd(mrpKey)}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="retail_margin_pct">Margin ${this.renderCostSortInd('retail_margin_pct')}</th>
+                <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="volume_30d_cases">30d Vol ${this.renderCostSortInd('volume_30d_cases')}</th>
+                <th style="text-align:right;width:64px;">Edit</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filtered.map(it => {
+                const bpc = it.bpc || 12;
+                const marginVal = isCase ? (Number(it.retail_margin_per_bottle || 0) * bpc) : Number(it.retail_margin_per_bottle || 0);
+                return `
+                  <tr class="clickable-row" data-action="cost-inspect" data-sku="${AppUtils.escapeHtml(it.sku_key)}">
+                    <td>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        ${it.brand_code ? `<span class="cost-code-pill num-tabular">${AppUtils.escapeHtml(it.brand_code)}</span>` : ''}
+                        <span style="font-weight:700;color:var(--text-primary);">${AppUtils.escapeHtml(it.product_name)}</span>
+                        ${it.has_price_change ? `<span class="brand-variant-pill" title="Price revision recorded in history">Revised</span>` : ''}
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;margin-top:3px;font-size:0.72rem;color:var(--text-muted);">
+                        ${AppComponents.renderCategoryBadge(it.category)}
+                        ${it.excise_category ? `<span>${AppUtils.escapeHtml(it.excise_category)}</span>` : ''}
+                        ${it.product_type ? `<span>• ${AppUtils.escapeHtml(it.product_type)}</span>` : ''}
+                      </div>
+                    </td>
+                    <td><span class="pack-pill">${AppUtils.escapeHtml(it.pack_size || it.size_ml)}</span></td>
+                    <td class="cell-num" style="text-align:right;font-weight:800;color:var(--accent-amber);">${fmtRs(it[basicKey])}</td>
+                    <td class="cell-num" style="text-align:right;color:var(--text-secondary);">${fmtRs(it[avKey])}</td>
+                    <td class="cell-num" style="text-align:right;color:var(--text-secondary);">${fmtRs(it[vatKey])}</td>
+                    <td class="cell-num" style="text-align:right;color:var(--text-muted);">${fmtRs(it[tpfKey])}</td>
+                    <td class="cell-num" style="text-align:right;font-weight:600;">${fmtRs(it[landedKey])}</td>
+                    <td class="cell-num" style="text-align:right;font-weight:800;color:var(--status-success);">${fmtRs(it[mrpKey])}</td>
+                    <td class="cell-num" style="text-align:right;">
+                      <div style="font-weight:600;">${fmtRs(marginVal)}</div>
+                      <div style="font-size:0.7rem;color:var(--text-muted);">${Number(it.retail_margin_pct || 0).toFixed(1)}%</div>
+                    </td>
+                    <td class="cell-num" style="text-align:right;">
+                      ${it.volume_30d_cases > 0 ? `
+                        <div style="font-weight:700;">${AppUtils.formatNumber(it.volume_30d_cases)} cs</div>
+                        <div style="font-size:0.7rem;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(it.billing_30d_basic, true)}</div>
+                      ` : `<span style="color:var(--text-muted);">—</span>`}
+                    </td>
+                    <td style="text-align:right;" onclick="event.stopPropagation();">
+                      <button type="button" class="action-btn" style="padding:3px 8px;font-size:0.72rem;" data-action="cost-open-edit" data-sku="${AppUtils.escapeHtml(it.sku_key)}">Edit</button>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    resEl.innerHTML = mobileCardsHTML + tableHTML;
+  },
+
+  inspectCostSku(skuKey) {
+    const items = (AppState.costCatalogData && AppState.costCatalogData.items) || [];
+    const it = items.find(x => x.sku_key === skuKey);
+    if (!it) return;
+
+    AppState.drawerItem = it;
+    AppState.drawerType = 'cost_sku';
+
+    const titleEl = document.getElementById('drawer-title');
+    const subEl = document.getElementById('drawer-subtitle');
+    const bodyEl = document.getElementById('drawer-body');
+    if (!bodyEl) return;
+
+    if (titleEl) titleEl.textContent = it.product_name;
+    if (subEl) {
+      const parts = [];
+      if (it.brand_code) parts.push(`Code ${it.brand_code}`);
+      if (it.pack_size) parts.push(it.pack_size);
+      if (it.excise_category) parts.push(it.excise_category);
+      if (it.product_type) parts.push(it.product_type);
+      subEl.textContent = parts.join(' • ');
+    }
+
+    const mrp = Number(it.mrp_per_bottle || 0);
+    const denom = mrp > 0 ? mrp : Math.max(Number(it.landed_per_bottle || 0), 1);
+    const pBasic = Math.max(0, Math.min(100, (Number(it.basic_per_bottle || 0) / denom) * 100));
+    const pAv = Math.max(0, Math.min(100, (Number(it.ad_valorem_per_bottle || 0) / denom) * 100));
+    const pVat = Math.max(0, Math.min(100, (Number(it.vat_per_bottle || 0) / denom) * 100));
+    const pTpf = Math.max(0, Math.min(100, (Number(it.tpf_per_bottle || 0) / denom) * 100));
+    const pMargin = Math.max(0, 100 - (pBasic + pAv + pVat + pTpf));
+    const fmt = (v) => `₹${AppUtils.formatNumber(v || 0, 2)}`;
+    const bpc = it.bpc || 12;
+    const hist = it.price_history || [];
+
+    bodyEl.innerHTML = `
+      <div class="drawer-action-bar">
+        <button type="button" class="action-btn" onclick="WorkspaceProducts.openCostEditModal('${AppUtils.escapeHtml(it.sku_key)}')" style="background:var(--accent-amber);color:#090B10;font-weight:700;border:none;">Edit Cost / Rate</button>
+        <button type="button" class="action-btn" onclick="WorkspaceProducts.copyCostSummary('${AppUtils.escapeHtml(it.sku_key)}')">Copy Cost Brief</button>
+      </div>
+
+      <div class="cost-waterfall-card">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;">
+          <span class="drawer-section-title" style="margin:0;">MRP Cost Breakdown (Per Bottle)</span>
+          <span class="num-tabular" style="font-weight:800;color:var(--status-success);font-size:1rem;">MRP ${fmt(it.mrp_per_bottle)}</span>
+        </div>
+        <div class="cost-waterfall-bar">
+          <div class="cw-seg cw-basic" style="width:${pBasic.toFixed(1)}%;" title="Bond Basic ${pBasic.toFixed(1)}%"></div>
+          <div class="cw-seg cw-av" style="width:${pAv.toFixed(1)}%;" title="Ad Valorem ${pAv.toFixed(1)}%"></div>
+          <div class="cw-seg cw-vat" style="width:${pVat.toFixed(1)}%;" title="VAT ${pVat.toFixed(1)}%"></div>
+          <div class="cw-seg cw-tpf" style="width:${Math.max(pTpf, 0.8).toFixed(1)}%;" title="TPF ${pTpf.toFixed(1)}%"></div>
+          <div class="cw-seg cw-margin" style="width:${pMargin.toFixed(1)}%;" title="Margin ${pMargin.toFixed(1)}%"></div>
+        </div>
+        <div class="cost-waterfall-legend num-tabular">
+          <span><i class="cw-dot cw-basic"></i>Basic ${pBasic.toFixed(1)}%</span>
+          <span><i class="cw-dot cw-av"></i>Ad Val ${pAv.toFixed(1)}%</span>
+          <span><i class="cw-dot cw-vat"></i>VAT ${pVat.toFixed(1)}%</span>
+          <span><i class="cw-dot cw-tpf"></i>TPF ${pTpf.toFixed(1)}%</span>
+          <span><i class="cw-dot cw-margin"></i>Margin ${pMargin.toFixed(1)}%</span>
+        </div>
+      </div>
+
+      <div class="drawer-section" style="margin-top:1rem;">
+        <div class="drawer-section-title">Per Bottle vs Per Case (${bpc} btls/cs)</div>
+        <table class="data-table" style="font-size:0.82rem;">
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th style="text-align:right;">Per Bottle</th>
+              <th style="text-align:right;">Per Case (${bpc})</th>
+            </tr>
+          </thead>
+          <tbody class="num-tabular">
+            <tr style="background:rgba(245,158,11,0.08);">
+              <td style="font-weight:700;color:var(--accent-amber);">Bond Billing (Basic)</td>
+              <td style="text-align:right;font-weight:800;color:var(--accent-amber);">${fmt(it.basic_per_bottle)}</td>
+              <td style="text-align:right;font-weight:800;color:var(--accent-amber);">${fmt(it.basic_per_case)}</td>
+            </tr>
+            <tr>
+              <td>Ad Valorem Levy</td>
+              <td style="text-align:right;">${fmt(it.ad_valorem_per_bottle)}</td>
+              <td style="text-align:right;">${fmt(it.ad_valorem_per_case)}</td>
+            </tr>
+            <tr>
+              <td>VAT Amount</td>
+              <td style="text-align:right;">${fmt(it.vat_per_bottle)}</td>
+              <td style="text-align:right;">${fmt(it.vat_per_case)}</td>
+            </tr>
+            <tr>
+              <td>TPF Amount</td>
+              <td style="text-align:right;">${fmt(it.tpf_per_bottle)}</td>
+              <td style="text-align:right;">${fmt(it.tpf_per_case)}</td>
+            </tr>
+            <tr style="border-top:1px solid var(--border-strong);font-weight:700;">
+              <td>Landed (Basic + Taxes)</td>
+              <td style="text-align:right;">${fmt(it.landed_per_bottle)}</td>
+              <td style="text-align:right;">${fmt(it.landed_per_case)}</td>
+            </tr>
+            <tr style="background:rgba(16,185,129,0.08);font-weight:800;">
+              <td style="color:var(--status-success);">Official Retail MRP</td>
+              <td style="text-align:right;color:var(--status-success);">${fmt(it.mrp_per_bottle)}</td>
+              <td style="text-align:right;color:var(--status-success);">${fmt(it.mrp_per_case)}</td>
+            </tr>
+            <tr>
+              <td style="color:var(--text-muted);">Retail Margin (${Number(it.retail_margin_pct || 0).toFixed(1)}%)</td>
+              <td style="text-align:right;">${fmt(it.retail_margin_per_bottle)}</td>
+              <td style="text-align:right;">${fmt(Number(it.retail_margin_per_bottle || 0) * bpc)}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="drawer-section" style="margin-top:1rem;">
+        <div class="drawer-section-title">30-Day Bond Impact &amp; Source</div>
+        <div class="detail-key-value-grid">
+          <div class="kv-item"><span class="kv-key">30d Volume</span><span class="kv-val num-tabular">${AppUtils.formatNumber(it.volume_30d_cases || 0)} cs</span></div>
+          <div class="kv-item"><span class="kv-key">Est. 30d Basic Billing</span><span class="kv-val num-tabular" style="color:var(--accent-amber);">${AppUtils.formatCurrencyINR(it.billing_30d_basic || 0, true)}</span></div>
+          <div class="kv-item"><span class="kv-key">Last Indent</span><span class="kv-val num-tabular" style="font-size:0.78rem;">${AppUtils.escapeHtml(it.last_indent_number || '—')}</span></div>
+          <div class="kv-item"><span class="kv-key">Last Verified</span><span class="kv-val num-tabular">${AppUtils.escapeHtml(it.last_seen_date || '—')}</span></div>
+        </div>
+      </div>
+
+      ${hist.length > 0 ? `
+        <div class="drawer-section" style="margin-top:1rem;">
+          <div class="drawer-section-title">Price History (${hist.length})</div>
+          <div style="display:flex;flex-direction:column;gap:5px;">
+            ${[...hist].reverse().map(h => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 8px;background:var(--bg-elevated);border:1px solid var(--border-hairline);border-radius:var(--radius-sm);font-size:0.78rem;" class="num-tabular">
+                <span><strong>${AppUtils.escapeHtml(h.date || '')}</strong> <span style="color:var(--text-muted);margin-left:4px;">${AppUtils.escapeHtml(h.indent_number || '')}</span></span>
+                <span>Basic <strong style="color:var(--accent-amber);">₹${AppUtils.formatNumber(h.basic_per_bottle, 2)}</strong> · MRP <strong style="color:var(--status-success);">₹${AppUtils.formatNumber(h.mrp_per_bottle, 0)}</strong></span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+    `;
+
+    window.openDrawer(true);
+  },
+
+  copyCostSummary(skuKey) {
+    const items = (AppState.costCatalogData && AppState.costCatalogData.items) || [];
+    const it = items.find(x => x.sku_key === skuKey);
+    if (!it) return;
+    const text = [
+      `*${it.product_name}* (${it.pack_size || it.size_ml}${it.brand_code ? ` · Code ${it.brand_code}` : ''})`,
+      `• Bond Basic: ₹${AppUtils.formatNumber(it.basic_per_bottle, 2)}/btl (₹${AppUtils.formatNumber(it.basic_per_case, 2)}/cs)`,
+      `• Taxes (Ad Val + VAT + TPF): ₹${AppUtils.formatNumber(it.total_tax_per_bottle, 2)}/btl`,
+      `• Landed: ₹${AppUtils.formatNumber(it.landed_per_bottle, 2)}/btl`,
+      `• Retail MRP: ₹${AppUtils.formatNumber(it.mrp_per_bottle, 2)}/btl (₹${AppUtils.formatNumber(it.mrp_per_case, 2)}/cs)`
+    ].join('\n');
+    AppUtils.copyToClipboard(text, 'SKU cost brief copied');
+  },
+
+  openCostEditModal(skuKey = null, isUnpriced = false) {
+    const dlg = document.getElementById('cost-edit-dialog');
+    const body = document.getElementById('cost-edit-dialog-body');
+    if (!dlg || !body) return;
+
+    let item = null;
+    if (skuKey && AppState.costCatalogData) {
+      const list = isUnpriced ? (AppState.costCatalogData.unpriced_active_skus || []) : (AppState.costCatalogData.items || []);
+      item = list.find(x => x.sku_key === skuKey) || null;
+    }
+
+    body.innerHTML = `
+      <form id="cost-edit-form" onsubmit="WorkspaceProducts.submitCostEditForm(event)">
+        <div class="cockpit-form-grid">
+          <div style="grid-column:1 / -1;">
+            <label class="truck-doc-edit-lbl" for="ce-name">Product Description *</label>
+            <input type="text" id="ce-name" class="search-input" required placeholder="e.g. CHERRAPUNJI EASTERN CRAFT GIN" value="${AppUtils.escapeHtml(item ? item.product_name : '')}" />
+          </div>
+          <div>
+            <label class="truck-doc-edit-lbl" for="ce-code">Brand Code</label>
+            <input type="text" id="ce-code" class="search-input" placeholder="e.g. 1534" value="${AppUtils.escapeHtml(item ? (item.brand_code || '') : '')}" />
+          </div>
+          <div>
+            <label class="truck-doc-edit-lbl" for="ce-cat">Category</label>
+            <select id="ce-cat" class="search-input">
+              <option value="IMFL" ${(item && item.category === 'IMFL') || !item ? 'selected' : ''}>IMFL</option>
+              <option value="BEER" ${item && item.category === 'BEER' ? 'selected' : ''}>Beer</option>
+              <option value="CS" ${item && item.category === 'CS' ? 'selected' : ''}>Country Spirit</option>
+            </select>
+          </div>
+          <div>
+            <label class="truck-doc-edit-lbl" for="ce-size">Bottle Size (ml) *</label>
+            <input type="number" id="ce-size" class="search-input" required min="50" value="${AppUtils.escapeHtml(item ? (item.size_ml || '750') : '750')}" oninput="WorkspaceProducts.updateCostEditPreview()" />
+          </div>
+          <div>
+            <label class="truck-doc-edit-lbl" for="ce-bpc">Bottles / Case (BPC) *</label>
+            <input type="number" id="ce-bpc" class="search-input" required min="1" value="${AppUtils.escapeHtml(item ? (item.bpc || '12') : '12')}" oninput="WorkspaceProducts.updateCostEditPreview()" />
+          </div>
+        </div>
+
+        <div class="cost-calc-box" style="margin-top:0.85rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:0.55rem;">
+            <span class="truck-doc-edit-lbl" style="margin:0;">Print-Indent Divisor (Bottles)</span>
+            <input type="number" id="ce-divisor" class="search-input" min="1" value="1" style="width:90px;text-align:right;font-weight:700;" oninput="WorkspaceProducts.updateCostEditPreview()" title="Set to 1 if entering per-bottle rates, or e.g. 3 if pasting total Basic for 3 bottles" />
+          </div>
+          <div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:0.65rem;">
+            Leave as <strong>1</strong> to enter per-bottle rates directly, or enter bottle count (e.g. <strong>3</strong>) to paste line totals straight from Print Indent.
+          </div>
+          <div class="cockpit-form-grid">
+            <div>
+              <label class="truck-doc-edit-lbl" for="ce-basic">Basic (Rs) *</label>
+              <input type="number" step="0.01" id="ce-basic" class="search-input" required value="${item && item.basic_per_bottle ? item.basic_per_bottle : ''}" placeholder="e.g. 3839.64 or 1279.88" oninput="WorkspaceProducts.updateCostEditPreview()" />
+            </div>
+            <div>
+              <label class="truck-doc-edit-lbl" for="ce-mrp">MRP per Bottle (Rs) *</label>
+              <input type="number" step="0.01" id="ce-mrp" class="search-input" required value="${item && item.mrp_per_bottle ? item.mrp_per_bottle : ''}" placeholder="e.g. 3100" oninput="WorkspaceProducts.updateCostEditPreview()" />
+            </div>
+            <div>
+              <label class="truck-doc-edit-lbl" for="ce-av">Ad Valorem Levy (Rs)</label>
+              <input type="number" step="0.01" id="ce-av" class="search-input" value="${item && item.ad_valorem_per_bottle ? item.ad_valorem_per_bottle : ''}" placeholder="0" oninput="WorkspaceProducts.updateCostEditPreview()" />
+            </div>
+            <div>
+              <label class="truck-doc-edit-lbl" for="ce-vat">VAT Amount (Rs)</label>
+              <input type="number" step="0.01" id="ce-vat" class="search-input" value="${item && item.vat_per_bottle ? item.vat_per_bottle : ''}" placeholder="0" oninput="WorkspaceProducts.updateCostEditPreview()" />
+            </div>
+            <div>
+              <label class="truck-doc-edit-lbl" for="ce-tpf">TPF Amount (Rs)</label>
+              <input type="number" step="0.01" id="ce-tpf" class="search-input" value="${item && item.tpf_per_bottle ? item.tpf_per_bottle : ''}" placeholder="0" oninput="WorkspaceProducts.updateCostEditPreview()" />
+            </div>
+            <div>
+              <label class="truck-doc-edit-lbl" for="ce-ptype">Product Type</label>
+              <input type="text" id="ce-ptype" class="search-input" value="${AppUtils.escapeHtml(item ? (item.product_type || '') : '')}" placeholder="Import / Domestic" />
+            </div>
+          </div>
+          <div id="ce-live-preview" class="cost-live-preview num-tabular"></div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:0.6rem;margin-top:1rem;">
+          <button type="button" class="action-btn" onclick="WorkspaceProducts.closeCostEditModal()">Cancel</button>
+          <button type="submit" id="ce-submit-btn" class="action-btn" style="background:var(--accent-amber);color:#090B10;font-weight:700;border:none;padding:8px 18px;">Save SKU Cost</button>
+        </div>
+      </form>
+    `;
+
+    this.updateCostEditPreview();
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+  },
+
+  updateCostEditPreview() {
+    const prevEl = document.getElementById('ce-live-preview');
+    if (!prevEl) return;
+    const div = Math.max(1, parseFloat(document.getElementById('ce-divisor')?.value || '1') || 1);
+    const bpc = Math.max(1, parseInt(document.getElementById('ce-bpc')?.value || '12', 10) || 12);
+    const basic = (parseFloat(document.getElementById('ce-basic')?.value || '0') || 0) / div;
+    const av = (parseFloat(document.getElementById('ce-av')?.value || '0') || 0) / div;
+    const vat = (parseFloat(document.getElementById('ce-vat')?.value || '0') || 0) / div;
+    const tpf = (parseFloat(document.getElementById('ce-tpf')?.value || '0') || 0) / div;
+    const mrp = parseFloat(document.getElementById('ce-mrp')?.value || '0') || 0;
+    const landed = basic + av + vat + tpf;
+    if (basic <= 0 && mrp <= 0) {
+      prevEl.innerHTML = `<span style="color:var(--text-muted);">Enter Basic and MRP to preview per-bottle &amp; per-case rates.</span>`;
+      return;
+    }
+    prevEl.innerHTML = `
+      <span>Bond Basic: <strong style="color:var(--accent-amber);">₹${AppUtils.formatNumber(basic, 2)}/btl</strong> (₹${AppUtils.formatNumber(basic * bpc, 2)}/cs)</span>
+      <span>•</span>
+      <span>Landed: <strong>₹${AppUtils.formatNumber(landed, 2)}/btl</strong></span>
+      <span>•</span>
+      <span>MRP: <strong style="color:var(--status-success);">₹${AppUtils.formatNumber(mrp, 2)}/btl</strong></span>
+    `;
+  },
+
+  closeCostEditModal() {
+    const dlg = document.getElementById('cost-edit-dialog');
+    if (dlg && dlg.open) {
+      if (typeof dlg.close === 'function') dlg.close();
+      else dlg.removeAttribute('open');
+    }
+  },
+
+  async submitCostEditForm(e) {
+    if (e) e.preventDefault();
+    const btn = document.getElementById('ce-submit-btn');
+    const div = Math.max(1, parseFloat(document.getElementById('ce-divisor')?.value || '1') || 1);
+    const payload = {
+      product_name: (document.getElementById('ce-name')?.value || '').trim(),
+      brand_code: (document.getElementById('ce-code')?.value || '').trim(),
+      category: document.getElementById('ce-cat')?.value || 'IMFL',
+      size_ml: (document.getElementById('ce-size')?.value || '').trim(),
+      bpc: parseInt(document.getElementById('ce-bpc')?.value || '12', 10) || 12,
+      bottles_count: div,
+      basic_total: parseFloat(document.getElementById('ce-basic')?.value || '0') || 0,
+      ad_valorem_total: parseFloat(document.getElementById('ce-av')?.value || '0') || 0,
+      vat_total: parseFloat(document.getElementById('ce-vat')?.value || '0') || 0,
+      tpf_total: parseFloat(document.getElementById('ce-tpf')?.value || '0') || 0,
+      mrp_per_bottle: parseFloat(document.getElementById('ce-mrp')?.value || '0') || 0,
+      product_type: (document.getElementById('ce-ptype')?.value || '').trim()
+    };
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Saving…';
+    }
+    try {
+      const res = await AppAPI.saveCostCatalogItem(payload);
+      this.closeCostEditModal();
+      AppUtils.showToast(`Saved cost for ${payload.product_name} (Basic ₹${AppUtils.formatNumber(res.item?.basic_per_bottle || 0, 2)}/btl)`, 'success');
+      this.renderCostingResults();
+      if (AppState.drawerType === 'cost_sku' && res.sku_key) {
+        this.inspectCostSku(res.sku_key);
+      }
+    } catch (err) {
+      AppUtils.showToast(err.message || 'Failed to save SKU cost', 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Save SKU Cost';
+      }
+    }
+  },
+
+  async triggerPortalCostHarvest(btn) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Triggering…';
+    }
+    try {
+      const res = await AppAPI.triggerCostCatalogHarvest(14, 'BOTH');
+      AppUtils.showToast(res.message || 'Triggered portal cost harvest!', 'success');
+    } catch (err) {
+      AppUtils.showToast(err.message || 'Cost harvest trigger failed', 'warning');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Harvest Costs';
+      }
+    }
+  },
+
+  exportCostCatalogCSV() {
+    const items = (AppState.costCatalogData && AppState.costCatalogData.items) || [];
+    if (!items.length) {
+      AppUtils.showToast('No priced SKUs to export yet', 'warning');
+      return;
+    }
+    const headers = [
+      'Brand Code', 'Product Description', 'Category', 'Excise Category', 'Product Type',
+      'Pack Size', 'Size (ml)', 'BPC',
+      'Bond Basic / Bottle', 'Bond Basic / Case',
+      'Ad Valorem / Bottle', 'VAT / Bottle', 'TPF / Bottle', 'Total Tax / Bottle',
+      'Landed / Bottle', 'Landed / Case',
+      'Retail MRP / Bottle', 'Retail MRP / Case',
+      'Retail Margin / Bottle', 'Retail Margin %',
+      '30d Cases', 'Est 30d Basic Billing', 'Last Indent', 'Last Updated'
+    ];
+    const csvRows = [headers.join(',')];
+    items.forEach(it => {
+      const vals = [
+        it.brand_code || '', it.product_name || '', it.category || '', it.excise_category || '', it.product_type || '',
+        it.pack_size || '', it.size_ml || '', it.bpc || 12,
+        it.basic_per_bottle || 0, it.basic_per_case || 0,
+        it.ad_valorem_per_bottle || 0, it.vat_per_bottle || 0, it.tpf_per_bottle || 0, it.total_tax_per_bottle || 0,
+        it.landed_per_bottle || 0, it.landed_per_case || 0,
+        it.mrp_per_bottle || 0, it.mrp_per_case || 0,
+        it.retail_margin_per_bottle || 0, it.retail_margin_pct || 0,
+        it.volume_30d_cases || 0, it.billing_30d_basic || 0, it.last_indent_number || '', it.last_seen_date || ''
+      ];
+      csvRows.push(vals.map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
+    });
+    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `PermTrack_Cost_Catalog_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    AppUtils.showToast(`Exported ${items.length} SKU costs to CSV`, 'success');
   }
 };
 

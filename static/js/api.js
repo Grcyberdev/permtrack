@@ -4,11 +4,65 @@
 const AppAPI = {
   _movementCache: new Map(),
   _movementCacheTTL: 90000,
-  _movementCacheMax: 15,
+  _movementCacheMax: 10,
+  _permitsInFlight: null,
+  _permitsInFlightKey: null,
   _trucksPrefetchStarted: false,
+  _warmSnapshotKey: 'permtrack_warm_snapshot_v1',
+  _warmSnapshotTTL: 4 * 60 * 60 * 1000,
 
   invalidateMovementCache() {
     this._movementCache.clear();
+    this._permitsInFlight = null;
+    this._permitsInFlightKey = null;
+  },
+
+  clearWarmSnapshot() {
+    try {
+      sessionStorage.removeItem(this._warmSnapshotKey);
+    } catch (_) {}
+  },
+
+  saveWarmSnapshot(data, mode, anchorDate, customStartDate, customEndDate) {
+    if (!data || !data.horizon) return;
+    try {
+      const liteData = { ...data, permits: [], permits_omitted: true };
+      const payload = {
+        ts: Date.now(),
+        mode: mode || 'day',
+        anchorDate: anchorDate || null,
+        customStartDate: customStartDate || null,
+        customEndDate: customEndDate || null,
+        user: AppState.user || null,
+        data: liteData
+      };
+      const serialized = JSON.stringify(payload);
+      // Guard sessionStorage quota (keep snapshot well under 1.2 MB)
+      if (serialized.length <= 1200000) {
+        sessionStorage.setItem(this._warmSnapshotKey, serialized);
+      }
+    } catch (_) {}
+  },
+
+  loadWarmSnapshot(mode, anchorDate, customStartDate, customEndDate) {
+    try {
+      const raw = sessionStorage.getItem(this._warmSnapshotKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.data || !parsed.ts) return null;
+      if ((Date.now() - parsed.ts) > this._warmSnapshotTTL) {
+        this.clearWarmSnapshot();
+        return null;
+      }
+      if ((parsed.mode || 'day') !== (mode || 'day')) return null;
+      if ((parsed.anchorDate || null) !== (anchorDate || null)) return null;
+      if (mode === 'range' && (parsed.customStartDate !== customStartDate || parsed.customEndDate !== customEndDate)) {
+        return null;
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
   },
 
   async fetchWithAuth(url, options = {}) {
@@ -16,25 +70,51 @@ const AppAPI = {
       'Accept': 'application/json',
       'Content-Type': 'application/json'
     };
-    options.headers = { ...defaultHeaders, ...options.headers };
-    options.credentials = 'include'; // Ensure cookies sent
+    const reqOptions = {
+      ...options,
+      headers: { ...defaultHeaders, ...(options.headers || {}) },
+      credentials: 'include'
+    };
+    const method = (reqOptions.method || 'GET').toUpperCase();
+    const maxRetries = (method === 'GET' && !options._noRetry) ? 2 : 0;
+    const retryDelays = [900, 1800];
 
-    try {
-      const response = await fetch(url, options);
-      if (response.status === 401) {
-        AppState.isAuthenticated = false;
-        AppState.user = null;
-        if (typeof window.renderAuthOverlay === 'function') {
-          window.renderAuthOverlay(true);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const response = await fetch(url, reqOptions);
+        if (response.status === 401) {
+          this.clearWarmSnapshot();
+          AppState.isAuthenticated = false;
+          AppState.user = null;
+          if (typeof window.renderAuthOverlay === 'function') {
+            window.renderAuthOverlay(true);
+          }
+          const authErr = new Error('Authentication required');
+          authErr.status = 401;
+          throw authErr;
         }
-        throw new Error('Authentication required');
-      }
-      return response;
-    } catch (err) {
-      if (!err || err.name !== 'AbortError') {
+        if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < maxRetries) {
+          await new Promise(r => setTimeout(r, retryDelays[attempt]));
+          if (reqOptions.signal && reqOptions.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          continue;
+        }
+        return response;
+      } catch (err) {
+        if (err && (err.name === 'AbortError' || err.status === 401)) {
+          throw err;
+        }
+        if (attempt < maxRetries) {
+          await new Promise(r => setTimeout(r, retryDelays[attempt]));
+          if (reqOptions.signal && reqOptions.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          continue;
+        }
         console.error(`API Request failed: ${url}`, err);
+        throw err;
       }
-      throw err;
     }
   },
 
@@ -43,14 +123,25 @@ const AppAPI = {
       const resp = await this.fetchWithAuth('/api/auth/status');
       if (resp.ok) {
         const data = await resp.json();
-        AppState.isAuthenticated = data.authenticated;
-        AppState.user = data.user;
+        AppState.isAuthenticated = Boolean(data.authenticated);
+        AppState.user = data.user || null;
+        if (!AppState.isAuthenticated) {
+          this.clearWarmSnapshot();
+        }
         return data;
       }
+      if (resp.status === 401 || resp.status === 403) {
+        this.clearWarmSnapshot();
+        AppState.isAuthenticated = false;
+        return { authenticated: false };
+      }
+      return { authenticated: null, transientError: true, status: resp.status };
     } catch (e) {
-      AppState.isAuthenticated = false;
+      if (e && e.status === 401) {
+        return { authenticated: false };
+      }
+      return { authenticated: null, transientError: true, error: e ? e.message : 'Network error' };
     }
-    return { authenticated: false };
   },
 
   async login(username, password) {
@@ -74,10 +165,12 @@ const AppAPI = {
       await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
     } finally {
       this.invalidateMovementCache();
+      this.clearWarmSnapshot();
       this._trucksPrefetchStarted = false;
       AppState.isAuthenticated = false;
       AppState.user = null;
       AppState.trucksData = null;
+      AppState.costCatalogData = null;
       if (typeof window.renderAuthOverlay === 'function') {
         window.renderAuthOverlay(true);
       }
@@ -110,6 +203,8 @@ const AppAPI = {
     if (startDate) params.set('start_date', startDate);
     if (endDate) params.set('end_date', endDate);
     if (forceRefresh) params.set('refresh', '1');
+    // Always fetch lightweight summary payload; Indents workspace & Excel export lazy-load /api/analytics/permits
+    params.set('include_permits', '0');
 
     try {
       const fetchOpts = signal ? { signal } : {};
@@ -121,18 +216,76 @@ const AppAPI = {
       if (data.horizon && data.horizon.available_dates) {
         AppState.availableDates = data.horizon.available_dates;
       }
-      // Store in client LRU cache for instant horizon switching
+      // Store lightweight payload in client LRU cache + sessionStorage warm snapshot
       this._movementCache.set(cacheKey, { ts: Date.now(), data });
       if (this._movementCache.size > this._movementCacheMax) {
         const oldestKey = this._movementCache.keys().next().value;
         this._movementCache.delete(oldestKey);
       }
+      this.saveWarmSnapshot(data, mode, date, startDate, endDate);
       return data;
     } finally {
       if (!signal || !signal.aborted) {
         AppState.isLoadingMovement = false;
       }
     }
+  },
+
+  async ensurePermitsLoaded(signal = null) {
+    const data = AppState.movementData;
+    if (!data || !data.horizon) return [];
+    if (!data.permits_omitted && Array.isArray(data.permits)) {
+      return data.permits;
+    }
+
+    const h = data.horizon;
+    const mode = h.mode || AppState.horizonMode || 'day';
+    const anchor = h.anchor_date || AppState.anchorDate || '';
+    const sDate = mode === 'range' ? (h.start_date || AppState.customStartDate || '') : '';
+    const eDate = mode === 'range' ? (h.end_date || AppState.customEndDate || '') : '';
+    const reqKey = `${mode}|${anchor}|${sDate}|${eDate}|${h.start_date_key}|${h.end_date_key}`;
+
+    if (this._permitsInFlight && this._permitsInFlightKey === reqKey) {
+      return this._permitsInFlight;
+    }
+
+    const params = new URLSearchParams();
+    params.set('mode', mode);
+    if (anchor) params.set('date', anchor);
+    if (sDate) params.set('start_date', sDate);
+    if (eDate) params.set('end_date', eDate);
+
+    const promise = (async () => {
+      try {
+        const fetchOpts = signal ? { signal } : {};
+        const resp = await this.fetchWithAuth(`/api/analytics/permits?${params.toString()}`, fetchOpts);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const payload = await resp.json();
+        const permits = Array.isArray(payload.permits) ? payload.permits : [];
+
+        // Only attach if the active horizon has not moved on while in flight
+        const cur = AppState.movementData;
+        if (cur && cur.horizon && cur.horizon.start_date_key === h.start_date_key && cur.horizon.end_date_key === h.end_date_key) {
+          // Keep LRU cache lightweight for huge months (> 2500 SKU lines) by shallow-cloning active object
+          if (permits.length > 2500) {
+            AppState.movementData = { ...cur, permits, permits_omitted: false };
+          } else {
+            cur.permits = permits;
+            cur.permits_omitted = false;
+          }
+        }
+        return permits;
+      } finally {
+        if (this._permitsInFlightKey === reqKey) {
+          this._permitsInFlight = null;
+          this._permitsInFlightKey = null;
+        }
+      }
+    })();
+
+    this._permitsInFlight = promise;
+    this._permitsInFlightKey = reqKey;
+    return promise;
   },
 
   async fetchGodownReconciliation(dateKey = null) {
@@ -206,9 +359,9 @@ const AppAPI = {
       this.fetchTruckEndorsements(false).catch(() => {});
     };
     if (typeof window.requestIdleCallback === 'function') {
-      window.requestIdleCallback(run, { timeout: 2500 });
+      window.requestIdleCallback(run, { timeout: 4000 });
     } else {
-      setTimeout(run, 1200);
+      setTimeout(run, 2500);
     }
   },
 
@@ -225,7 +378,7 @@ const AppAPI = {
     }
   },
 
-  async updateTruckStatus(sheetName, truckNumber, endorsementDate, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null, rowIndex = null, supplier = null, permitNumber = null, passNumber = null) {
+  async updateTruckStatus(sheetName, truckNumber, endorsementDate, newStatus, dateArrived = null, dateCompleted = null, incidentNote = null, rowIndex = null, supplier = null, permitNumber = null, passNumber = null, truckId = null) {
     const payload = {
       sheet_name: sheetName,
       truck_number: truckNumber,
@@ -237,6 +390,7 @@ const AppAPI = {
       row_index: rowIndex,
       supplier: supplier
     };
+    if (truckId) payload.truck_id = truckId;
     if (permitNumber !== null && permitNumber !== undefined) {
       payload.permit_number = permitNumber;
     }
@@ -253,7 +407,140 @@ const AppAPI = {
     }
     const res = await resp.json();
     if (res.data) {
+      if (typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks._reconcileServerSnapshot) {
+        WorkspaceTrucks._reconcileServerSnapshot(res.data);
+      } else {
+        AppState.trucksData = res.data;
+      }
+    }
+    return res;
+  },
+
+  async getTrucksSyncStatus() {
+    const resp = await this.fetchWithAuth('/api/trucks/sync-status');
+    if (!resp.ok) return null;
+    return await resp.json();
+  },
+
+  async createTruckEndorsement(payload) {
+    const resp = await this.fetchWithAuth('/api/trucks/create', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(res.error || `HTTP ${resp.status}: Failed to create truck endorsement`);
+    }
+    if (res.data) {
       AppState.trucksData = res.data;
+    }
+    return res;
+  },
+
+  async editTruckEndorsement(payload) {
+    const resp = await this.fetchWithAuth('/api/trucks/edit', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(res.error || `HTTP ${resp.status}: Failed to edit truck endorsement`);
+    }
+    if (res.data) {
+      AppState.trucksData = res.data;
+    }
+    return res;
+  },
+
+  async deleteTruckEndorsement(payload) {
+    const resp = await this.fetchWithAuth('/api/trucks/delete', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(res.error || `HTTP ${resp.status}: Failed to delete truck endorsement`);
+    }
+    if (res.data) {
+      AppState.trucksData = res.data;
+    }
+    return res;
+  },
+
+  async batchUpdateTruckStatus(items, newStatus = null, bay = null) {
+    const payload = { items };
+    if (newStatus) payload.new_status = newStatus;
+    if (bay !== null && bay !== undefined) payload.bay = bay;
+    const resp = await this.fetchWithAuth('/api/trucks/batch-status', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(res.error || `HTTP ${resp.status}: Batch update failed`);
+    }
+    if (res.data) {
+      AppState.trucksData = res.data;
+    }
+    return res;
+  },
+
+  async saveTruckOpsMeta(payload) {
+    const resp = await this.fetchWithAuth('/api/trucks/ops-meta', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(res.error || `HTTP ${resp.status}: Failed to save yard metadata`);
+    }
+    if (res.data) {
+      AppState.trucksData = res.data;
+    }
+    return res;
+  },
+
+  async fetchCostCatalog(force = false) {
+    if (!force && AppState.costCatalogData) {
+      return AppState.costCatalogData;
+    }
+    AppState.isLoadingCostCatalog = true;
+    try {
+      const url = force ? '/api/cost-catalog?refresh=1' : '/api/cost-catalog';
+      const resp = await this.fetchWithAuth(url);
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(res.error || `HTTP ${resp.status}: Failed to load cost catalog`);
+      }
+      AppState.costCatalogData = res;
+      return res;
+    } finally {
+      AppState.isLoadingCostCatalog = false;
+    }
+  },
+
+  async saveCostCatalogItem(payload) {
+    const resp = await this.fetchWithAuth('/api/cost-catalog/item', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(res.error || `HTTP ${resp.status}: Failed to save SKU cost`);
+    }
+    this.invalidateMovementCache();
+    await this.fetchCostCatalog(true);
+    return res;
+  },
+
+  async triggerCostCatalogHarvest(lookbackDays = 14, bond = 'BOTH') {
+    const resp = await this.fetchWithAuth('/api/cost-catalog/trigger-harvest', {
+      method: 'POST',
+      body: JSON.stringify({ lookback_days: lookbackDays, bond })
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(res.error || `HTTP ${resp.status}: Failed to trigger cost harvest`);
     }
     return res;
   }

@@ -31,3 +31,6 @@ scripts/sync_october_state.py
 cookies.txt
 scratch/
 config/truck_endorsements_cache.json
+config/truck_ops_meta.json
+config/.lite_index_v1.json
+config/.bundled_sync_sig

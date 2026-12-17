@@ -33,8 +33,10 @@ from main_permits import (
     scrape_permits_from_stock_dispatch,
     load_completed_cache,
     ensure_active_proxy,
-    upload_results_to_server
+    upload_results_to_server,
+    upload_cost_catalog_to_server
 )
+import cost_catalog as cost_cat
 from reconciler import (
     clean_permit_records,
     get_unique_indent_id,
@@ -140,6 +142,9 @@ class PermTrackDaemon:
         if not self.completed_cache:
             self.completed_cache = load_completed_cache(now_ist, lookback_days=self.lookback_days)
             print(f"📦 Daemon in-memory cache initialized with {len(self.completed_cache)} completed indent keys.")
+
+        cost_catalog = cost_cat.load_cost_catalog(automation_utils.get_data_dir())
+        initial_cost_count = len(cost_catalog.get("skus", {}))
             
         bonds_to_run = []
         if self.bond in ["IMFL", "BOTH"] and imfl_user and imfl_pass:
@@ -164,7 +169,8 @@ class PermTrackDaemon:
                 # 1. Scrape Pending Indents (lookback 7 days)
                 p_recs, p_ok, p_errs = scrape_permits_from_stock_dispatch(
                     driver, wait, now_ist, bond_type, status_filter="Pending",
-                    lookback_days=self.lookback_days, completed_cache=self.completed_cache
+                    lookback_days=self.lookback_days, completed_cache=self.completed_cache,
+                    cost_catalog=cost_catalog
                 )
                 all_pending.extend(p_recs)
                 cycle_errors += p_errs
@@ -172,7 +178,8 @@ class PermTrackDaemon:
                 # 2. Scrape Completed Dispatches (incremental with cache)
                 c_recs, c_ok, c_errs = scrape_permits_from_stock_dispatch(
                     driver, wait, now_ist, bond_type, status_filter="Pass Issued",
-                    lookback_days=2, completed_cache=self.completed_cache
+                    lookback_days=2, completed_cache=self.completed_cache,
+                    cost_catalog=cost_catalog
                 )
                 all_completed.extend(c_recs)
                 cycle_errors += c_errs
@@ -181,6 +188,13 @@ class PermTrackDaemon:
                 print(f"❌ Error during {bond_type} scrape in daemon: {e_scrape}")
                 traceback.print_exc()
                 cycle_errors += 1
+
+        if len(cost_catalog.get("skus", {})) > initial_cost_count:
+            try:
+                cost_cat.save_cost_catalog(automation_utils.get_data_dir(), cost_catalog)
+                upload_cost_catalog_to_server(cost_catalog)
+            except Exception as e_cc_d:
+                print(f"⚠️ Daemon cost catalog sync warning: {e_cc_d}")
                 
         cycle_duration = time.time() - cycle_start
         print(f"\n📊 Cycle Results: {len(all_pending)} pending SKUs, {len(all_completed)} completed SKUs (errors: {cycle_errors}) in {cycle_duration:.1f}s")

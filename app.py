@@ -1,6 +1,7 @@
 import os
 import sys
 import gc
+import functools
 import json
 import glob
 import asyncio
@@ -43,6 +44,7 @@ from reconciler import (
 import automation_utils
 import auth
 import datastore_sync
+import cost_catalog as cost_cat
 
 # Lazy-loaded heavy modules (pdf_report / ReportLab, sheets_sync / gspread)
 # Keeps cold-start VM boot fast and memory footprint minimal on 512MB instances.
@@ -53,6 +55,84 @@ def _get_sheets_sync():
 def _get_generate_report_pdf():
     from pdf_report import generate_report_pdf as _grp
     return _grp
+
+import html as _html_mod
+
+_BRAND_ALIAS_CACHE: Dict[str, Any] = {"sig": None, "map": {}}
+
+
+def base_canonical_brand_key(raw_name: Any) -> str:
+    """
+    Deterministic canonical key for exact-same physical products split ONLY by
+    Assam Excise portal punctuation/backticks/HTML entities/known typo quirks.
+    NEVER drops or merges distinct product words (e.g. LUXURY vs RESERVE, SPECIAL, PET, CLASSIC).
+    """
+    s = _html_mod.unescape(str(raw_name or "")).strip().upper()
+    if not s:
+        return ""
+    s = s.replace("`", "").replace("'", "").replace("\u2019", "")
+    s = re.sub(r"\bSEAGRAMSS\b", "SEAGRAMS", s)
+    s = re.sub(r"\bWHISKEY\b", "WHISKY", s)
+    s = re.sub(r"\bBLENDED\s+SW\b", "BLENDED SCOTCH WHISKY", s)
+    return re.sub(r"[^A-Z0-9]", "", s)
+
+
+def clean_brand_display_name(raw_name: Any) -> str:
+    """Unescapes HTML entities (e.g. &amp; -> &) and replaces stray portal backticks with apostrophes."""
+    s = _html_mod.unescape(str(raw_name or "")).strip()
+    if not s:
+        return "Unknown Brand"
+    return s.replace("`", "'")
+
+
+def _load_brand_aliases(config_dir: Optional[str] = None) -> Dict[str, str]:
+    """
+    Loads curated Brand Family aliases from config/brand_aliases.json (and optional DATA_DIR override).
+    Returns mapping: base_canonical_brand_key(member) -> family_display_name.
+    """
+    paths = [os.path.join(PROJECT_ROOT, "config", "brand_aliases.json")]
+    if config_dir:
+        cand = os.path.join(config_dir, "brand_aliases.json")
+        if os.path.abspath(cand) != os.path.abspath(paths[0]):
+            paths.append(cand)
+    sig = tuple((p, os.path.getmtime(p) if os.path.exists(p) else 0) for p in paths)
+    if _BRAND_ALIAS_CACHE["sig"] == sig:
+        return _BRAND_ALIAS_CACHE["map"]
+
+    alias_map: Dict[str, str] = {}
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                cfg = json.load(f) or {}
+            for fam_display, members in (cfg.get("families") or {}).items():
+                fam_clean = clean_brand_display_name(fam_display)
+                alias_map[base_canonical_brand_key(fam_clean)] = fam_clean
+                for m in (members or []):
+                    mk = base_canonical_brand_key(m)
+                    if mk:
+                        alias_map[mk] = fam_clean
+        except Exception as e:
+            print(f"⚠️ Failed loading brand_aliases.json ({p}): {e}")
+
+    _BRAND_ALIAS_CACHE["sig"] = sig
+    _BRAND_ALIAS_CACHE["map"] = alias_map
+    return alias_map
+
+
+def resolve_canonical_brand(raw_name: Any, alias_map: Optional[Dict[str, str]] = None) -> Tuple[str, Optional[str]]:
+    """
+    Returns (canonical_key, curated_family_display_name_or_None).
+    """
+    bk = base_canonical_brand_key(raw_name)
+    if not bk:
+        return ("UNKNOWNBRAND", None)
+    if alias_map and bk in alias_map:
+        fam = alias_map[bk]
+        return ("FAM:" + base_canonical_brand_key(fam), fam)
+    return (bk, None)
+
 
 app = FastAPI(title="PermTrack - Assam Excise Revenue Tracker")
 
@@ -117,6 +197,28 @@ def sync_bundled_data(force: bool = False) -> dict:
     if os.path.exists(bundled_cfg) and (not os.path.exists(target_cfg) or force):
         shutil.copy2(bundled_cfg, target_cfg)
         synced_files.append("config.json (copied)")
+
+    # 2b. Sync sku_cost_catalog.json (non-destructive merge into DATA_DIR)
+    bundled_cc = os.path.join(bundled_dir, "sku_cost_catalog.json")
+    target_cc = os.path.join(target_dir, "sku_cost_catalog.json")
+    if os.path.exists(bundled_cc):
+        if not os.path.exists(target_cc):
+            shutil.copy2(bundled_cc, target_cc)
+            synced_files.append("sku_cost_catalog.json (copied)")
+        else:
+            try:
+                b_cat = cost_cat.load_cost_catalog(bundled_dir)
+                t_cat = cost_cat.load_cost_catalog(target_dir)
+                before_n = len(t_cat.get("skus", {}))
+                added_n = 0
+                for sk, item in (b_cat.get("skus") or {}).items():
+                    if sk not in t_cat.get("skus", {}):
+                        added_n += cost_cat.upsert_print_indent_lines(t_cat, [item], source=item.get("source", "printindent"))
+                if added_n > 0 and len(t_cat.get("skus", {})) > before_n:
+                    cost_cat.save_cost_catalog(target_dir, t_cat)
+                    synced_files.append(f"sku_cost_catalog.json (+{added_n} bundled)")
+            except Exception as e_cc_sync:
+                print(f"⚠️ Error syncing sku_cost_catalog.json: {e_cc_sync}")
 
     # 3. Sync backup_permits_*.json
     bundled_backups = glob.glob(os.path.join(bundled_dir, "backup_permits_*.json"))
@@ -219,14 +321,59 @@ def _run_background_startup_sync():
     except Exception as e:
         print(f"⚠️ Startup bundled sync failed: {e}")
 
+    # Pre-warm the default lightweight Day view BEFORE remote GitHub network I/O
+    # so the very first user request after Fly cold-start hits RAM cache in milliseconds.
+    try:
+        _ensure_lite_index_loaded(target_dir)
+        _compute_movement_analytics_sync(mode="day", include_permits=False)
+        print("⚡ Startup pre-warm completed for default Day horizon.")
+    except Exception as e_pw:
+        print(f"⚠️ Startup pre-warm warning: {e_pw}")
+
     try:
         res = datastore_sync.sync_from_github_datastore(target_dir, force=True)
         if res.get("updated_files"):
             _FILE_RECORDS_CACHE.clear()
+            _FILE_COMPLETED_IIDS_CACHE.clear()
             _RECONCILED_PENDING_CACHE.clear()
             _MOVEMENT_RESPONSE_CACHE.clear()
+            _compute_movement_analytics_sync(mode="day", include_permits=False)
     except Exception as e_ds:
         print(f"⚠️ Startup GitHub data-store sync warning: {e_ds}")
+
+
+_BG_DS_SYNC_LOCK = threading.Lock()
+_BG_DS_SYNC_RUNNING = False
+
+
+def _trigger_async_datastore_sync(config_dir: str) -> None:
+    """Triggers a non-blocking GitHub data-store check in a background thread so HTTP requests never stall."""
+    global _BG_DS_SYNC_RUNNING
+    if _BG_DS_SYNC_RUNNING:
+        return
+    if not _BG_DS_SYNC_LOCK.acquire(blocking=False):
+        return
+    _BG_DS_SYNC_RUNNING = True
+
+    def _worker():
+        global _BG_DS_SYNC_RUNNING
+        try:
+            ds_res = datastore_sync.sync_from_github_datastore(config_dir, force=False)
+            if ds_res.get("updated_files"):
+                _FILE_RECORDS_CACHE.clear()
+                _FILE_COMPLETED_IIDS_CACHE.clear()
+                _RECONCILED_PENDING_CACHE.clear()
+                _MOVEMENT_RESPONSE_CACHE.clear()
+        except Exception as e_ds:
+            print(f"⚠️ Background data-store check warning: {e_ds}")
+        finally:
+            _BG_DS_SYNC_RUNNING = False
+            try:
+                _BG_DS_SYNC_LOCK.release()
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 @app.on_event("startup")
 async def on_startup():
@@ -714,8 +861,115 @@ def load_normalized_godown_recon(config_dir: str) -> Dict[str, Any]:
         return {}
 
 _FILE_RECORDS_CACHE: "OrderedDict[str, Tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
-_FILE_RECORDS_CACHE_MAX = 8
+_FILE_RECORDS_CACHE_MAX = 4
 _FILE_COMPLETED_IIDS_CACHE: Dict[str, Tuple[float, Set[str]]] = {}
+
+# Compact per-file summary index (~1-2 MB RAM total for 100+ backups, persisted to DATA_DIR/.lite_index_v1.json)
+# Allows skipping historical files outside the active 35-day window while keeping all-time retailer order counts
+# and canonical brand frequencies 100% exact.
+_FILE_LITE_INDEX: Dict[str, Dict[str, Any]] = {}
+_FILE_LITE_INDEX_LOADED_DIR: Optional[str] = None
+_FILE_LITE_INDEX_LOCK = threading.Lock()
+_LITE_INDEX_FILENAME = ".lite_index_v1.json"
+
+
+def _ensure_lite_index_loaded(config_dir: str) -> None:
+    global _FILE_LITE_INDEX_LOADED_DIR
+    if _FILE_LITE_INDEX_LOADED_DIR == config_dir:
+        return
+    with _FILE_LITE_INDEX_LOCK:
+        if _FILE_LITE_INDEX_LOADED_DIR == config_dir:
+            return
+        idx_path = os.path.join(config_dir, _LITE_INDEX_FILENAME)
+        if os.path.exists(idx_path):
+            try:
+                with open(idx_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for fname, entry in raw.items():
+                        if isinstance(entry, dict) and "mtime" in entry:
+                            _FILE_LITE_INDEX[os.path.join(config_dir, fname)] = entry
+            except Exception as e:
+                print(f"⚠️ Could not load lite index: {e}")
+        _FILE_LITE_INDEX_LOADED_DIR = config_dir
+
+
+def _persist_lite_index(config_dir: str) -> None:
+    idx_path = os.path.join(config_dir, _LITE_INDEX_FILENAME)
+    try:
+        with _FILE_LITE_INDEX_LOCK:
+            compact = {}
+            for fp, entry in _FILE_LITE_INDEX.items():
+                if os.path.dirname(fp) == config_dir and os.path.exists(fp):
+                    compact[os.path.basename(fp)] = entry
+        tmp_path = idx_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(compact, f, separators=(",", ":"))
+        os.replace(tmp_path, idx_path)
+    except Exception:
+        pass
+
+
+def _build_lite_entry_from_recs(recs: List[Dict[str, Any]], f_date_key: str, mtime: float, fsize: int) -> Dict[str, Any]:
+    eff_dates: Set[str] = set()
+    completed_iids: Set[str] = set()
+    party_pids: Dict[str, Set[str]] = {}
+    brand_raw_freq: Dict[str, int] = {}
+    seen_pkeys: Set[str] = set()
+
+    for raw_rec in recs:
+        st = str(raw_rec.get("Status") or "").strip().upper()
+        tp = str(raw_rec.get("Transit Pass") or "").strip().upper()
+        if st == "COMPLETED" or tp.startswith("TP"):
+            completed_iids.add(get_unique_indent_id(raw_rec))
+        if st != "COMPLETED" or not tp.startswith("TP"):
+            continue
+        pname_up = str(raw_rec.get("Product Name") or "").upper()
+        if "VERIFIED DISPATCH BALANCE" in pname_up:
+            continue
+        pkey = get_unique_permit_key(raw_rec)
+        if pkey in seen_pkeys:
+            continue
+        seen_pkeys.add(pkey)
+        eff_k = get_record_effective_date_key(raw_rec, default_date_key=f_date_key)
+        eff_dates.add(eff_k)
+        pt = raw_rec.get("Retailer Name") or raw_rec.get("Licensee Name") or "Unknown Licensee"
+        pid = str(raw_rec.get("Permit Number") or raw_rec.get("Transit Pass") or raw_rec.get("Indent Number") or "").strip()
+        if pid:
+            party_pids.setdefault(pt, set()).add(pid)
+        rb = str(raw_rec.get("Product Name") or "Unknown Brand").strip()
+        brand_raw_freq[rb] = brand_raw_freq.get(rb, 0) + 1
+
+    return {
+        "mtime": round(mtime, 3),
+        "size": fsize,
+        "eff_dates": sorted(eff_dates),
+        "completed_iids": sorted(completed_iids),
+        "party_pids": {k: sorted(v) for k, v in party_pids.items()},
+        "brand_raw_freq": brand_raw_freq,
+    }
+
+
+def _get_file_lite_entry(filepath: str, f_date_key: str, config_dir: str) -> Tuple[Dict[str, Any], bool]:
+    """Returns (lite_entry, was_newly_built). Zero disk JSON parse if (mtime, size) matches cache."""
+    _ensure_lite_index_loaded(config_dir)
+    try:
+        st = os.stat(filepath)
+        mtime = round(st.st_mtime, 3)
+        fsize = st.st_size
+    except Exception:
+        mtime, fsize = 0.0, 0
+
+    existing = _FILE_LITE_INDEX.get(filepath)
+    if existing and existing.get("mtime") == mtime and existing.get("size") == fsize:
+        return (existing, False)
+
+    recs = get_cached_backup_records(filepath)
+    entry = _build_lite_entry_from_recs(recs, f_date_key, mtime, fsize)
+    with _FILE_LITE_INDEX_LOCK:
+        _FILE_LITE_INDEX[filepath] = entry
+    _FILE_COMPLETED_IIDS_CACHE[filepath] = (mtime, set(entry["completed_iids"]))
+    return (entry, True)
 
 def _extract_completed_iids(recs: List[Dict[str, Any]]) -> Set[str]:
     completed: Set[str] = set()
@@ -728,16 +982,24 @@ def _extract_completed_iids(recs: List[Dict[str, Any]]) -> Set[str]:
 
 def get_cached_completed_iids(filepath: str) -> Set[str]:
     """
-    Lightweight cache of completed indent IDs per backup file (tiny memory footprint vs full JSON dicts).
+    Lightweight cache of completed indent IDs per backup file (reuses persisted lite index when available).
     """
     try:
-        mtime = os.path.getmtime(filepath)
+        st = os.stat(filepath)
+        mtime = round(st.st_mtime, 3)
+        fsize = st.st_size
     except Exception:
-        mtime = 0.0
+        mtime, fsize = 0.0, 0
     cached = _FILE_COMPLETED_IIDS_CACHE.get(filepath)
     if cached is not None and cached[0] == mtime:
         return cached[1]
-    if filepath in _FILE_RECORDS_CACHE and _FILE_RECORDS_CACHE[filepath][0] == mtime:
+    _ensure_lite_index_loaded(os.path.dirname(filepath))
+    lite = _FILE_LITE_INDEX.get(filepath)
+    if lite and lite.get("mtime") == mtime and lite.get("size") == fsize:
+        iids = set(lite.get("completed_iids") or ())
+        _FILE_COMPLETED_IIDS_CACHE[filepath] = (mtime, iids)
+        return iids
+    if filepath in _FILE_RECORDS_CACHE and round(_FILE_RECORDS_CACHE[filepath][0], 3) == mtime:
         iids = _extract_completed_iids(_FILE_RECORDS_CACHE[filepath][1])
         _FILE_COMPLETED_IIDS_CACHE[filepath] = (mtime, iids)
         return iids
@@ -779,7 +1041,7 @@ def get_cached_backup_records(filepath: str) -> List[Dict[str, Any]]:
         recs = []
     _FILE_RECORDS_CACHE[filepath] = (mtime, recs)
     _FILE_RECORDS_CACHE.move_to_end(filepath)
-    _FILE_COMPLETED_IIDS_CACHE[filepath] = (mtime, _extract_completed_iids(recs))
+    _FILE_COMPLETED_IIDS_CACHE[filepath] = (round(mtime, 3), _extract_completed_iids(recs))
     while len(_FILE_RECORDS_CACHE) > _FILE_RECORDS_CACHE_MAX:
         _FILE_RECORDS_CACHE.popitem(last=False)
     return recs
@@ -830,6 +1092,27 @@ def get_cached_sku_rates(config_dir: str) -> Dict[str, float]:
     _CACHED_SKU_RATES_LAST_CHECK = now
     return _CACHED_SKU_RATES
 
+_COST_CATALOG_CACHE: Dict[str, Any] = {"mtime": -1.0, "data": None}
+
+def get_cached_cost_catalog(config_dir: str) -> Dict[str, Any]:
+    """Loads sku_cost_catalog.json with mtime-based caching (O(1) on steady state)."""
+    bundled_dir = os.path.join(PROJECT_ROOT, "config")
+    p_primary = cost_cat.get_cost_catalog_path(config_dir)
+    p_bundled = cost_cat.get_cost_catalog_path(bundled_dir)
+    mt = 0.0
+    for p in (p_primary, p_bundled):
+        if os.path.exists(p):
+            try:
+                mt = max(mt, os.path.getmtime(p))
+            except Exception:
+                pass
+    if _COST_CATALOG_CACHE["data"] is not None and mt == _COST_CATALOG_CACHE["mtime"]:
+        return _COST_CATALOG_CACHE["data"]
+    data = cost_cat.load_cost_catalog(config_dir, fallback_dir=bundled_dir)
+    _COST_CATALOG_CACHE["mtime"] = mt
+    _COST_CATALOG_CACHE["data"] = data
+    return data
+
 _RECONCILED_PENDING_CACHE: "OrderedDict[Tuple[str, float], List[Dict[str, Any]]]" = OrderedDict()
 _RECONCILED_PENDING_CACHE_MAX = 12
 
@@ -871,15 +1154,21 @@ def get_cached_reconciled_pending(
         _RECONCILED_PENDING_CACHE.move_to_end(cache_key)
         return [dict(r) for r in _RECONCILED_PENDING_CACHE[cache_key]]
 
-    t_finfo = by_date[target_recon_date_key]
-    raw_target_records = get_cached_backup_records(t_finfo["filepath"])
-    t_date_str = t_dt.strftime("%d-%b-%Y") if t_dt else None
-    reconciled_target = reconcile_permits(raw_target_records, t_date_str, config_dir, lookback_days=7)
-    
     # Pre-collect all completed indents across all available backups using lightweight ID cache
     all_completed_iids = set()
     for _, finfo in by_date.items():
         all_completed_iids.update(get_cached_completed_iids(finfo["filepath"]))
+
+    t_finfo = by_date[target_recon_date_key]
+    raw_target_records = get_cached_backup_records(t_finfo["filepath"])
+    t_date_str = t_dt.strftime("%d-%b-%Y") if t_dt else None
+    reconciled_target = reconcile_permits(
+        raw_target_records,
+        t_date_str,
+        config_dir,
+        lookback_days=7,
+        precomputed_completed_indents=all_completed_iids,
+    )
 
     pending_list = [
         r for r in reconciled_target
@@ -912,18 +1201,68 @@ def parse_flexible_date(date_str: Optional[str]) -> Optional[datetime]:
 def find_prev_operating_date(sorted_available_dates: List[str], before_key: str, by_date: Dict[str, Any]) -> Optional[str]:
     """
     Finds the latest available date strictly before before_key that has at least one completed TP dispatch.
+    Checks the persisted lite index first to avoid unnecessary disk reads on cold boot.
     """
     for dk in reversed([k for k in sorted_available_dates if k < before_key]):
         finfo = by_date.get(dk)
         if not finfo:
             continue
-        recs = get_cached_backup_records(finfo["filepath"])
+        fpath = finfo["filepath"]
+        config_dir = os.path.dirname(fpath)
+        _ensure_lite_index_loaded(config_dir)
+        lite = _FILE_LITE_INDEX.get(fpath)
+        if lite is not None:
+            try:
+                st = os.stat(fpath)
+                if lite.get("mtime") == round(st.st_mtime, 3) and lite.get("size") == st.st_size:
+                    if lite.get("eff_dates"):
+                        return dk
+                    continue
+            except Exception:
+                pass
+        recs = get_cached_backup_records(fpath)
         for r in recs:
             if str(r.get("Status") or "").strip().upper() == "COMPLETED":
                 tp = str(r.get("Transit Pass") or "").strip().upper()
                 if tp.startswith("TP") and "VERIFIED DISPATCH BALANCE" not in str(r.get("Product Name") or "").upper():
                     return dk
     return None
+
+_RE_SPIRIT_KW = re.compile(r'\b(?:RUM|WHISKY|WHISKEY|SCOTCH|VODKA|BRANDY|GIN|TEQUILA|LIQUEUR|WINE|JAMESON)\b')
+_RE_ALE_STOUT = re.compile(r'\b(?:ALE|STOUT)\b')
+_BEER_KEYWORDS = (
+    "DRAUGHT", "LAGER", "PILSNER", "CIDER", "WHEAT BEER",
+    "BIRA", "KINGFISHER", "TUBORG", "CARLSBERG", "BUDWEISER", "HE-MAN",
+    "GODFATHER", "SIMBA", "CORONA", "HEINEKEN", "FOSTERS", "FOSTER`S", "BREEZER",
+    "BACARDI BREEZER", "HAYWARDS 5000", "KNOCK OUT", "KALYANI", "BLACK FORT",
+    "STERREN", "HUNTER", "BROCODE", "WHITE RHINO",
+    "LONE WOLF", "SIX FIELDS", "MACH 11", "HOEGAARDEN", "STELLA", "MILLER",
+    "PREMIUM LAGER"
+)
+
+@functools.lru_cache(maxsize=4096)
+def _classify_product_category(b: str, c: str, p: str) -> str:
+    # 1. Country Spirit (CS)
+    if b == "CS" or "COUNTRY" in c or "MASTI" in p or "CS " in p or "RHINO" in p or "VERIFIED DISPATCH BALANCE" in p:
+        return "CS"
+
+    # 2. Guard against spirit names that contain beer substrings (e.g. CALENTER matching ALE, JAMESON STOUT EDITION)
+    if _RE_SPIRIT_KW.search(p) or _RE_SPIRIT_KW.search(c):
+        return "IMFL"
+
+    # 3. Explicit Beer indicator in name or excise category
+    if "BEER" in p or "BEER" in c:
+        return "BEER"
+
+    # 4. Known Beer & RTD brands
+    if any(k in c or k in p for k in _BEER_KEYWORDS):
+        return "BEER"
+
+    # 5. Short beer words using strict word boundaries (\bALE\b, \bSTOUT\b)
+    if _RE_ALE_STOUT.search(p) or _RE_ALE_STOUT.search(c):
+        return "BEER"
+
+    return "IMFL"
 
 def get_product_category(item: Dict[str, Any]) -> str:
     """
@@ -937,38 +1276,7 @@ def get_product_category(item: Dict[str, Any]) -> str:
     b = (item.get("Bond Type") or "").upper().strip()
     c = (item.get("Category") or "").upper().strip()
     p = (item.get("Product Name") or "").upper().strip()
-
-    # 1. Country Spirit (CS)
-    if b == "CS" or "COUNTRY" in c or "MASTI" in p or "CS " in p or "RHINO" in p or "VERIFIED DISPATCH BALANCE" in p:
-        return "CS"
-
-    # 2. Guard against spirit names that contain beer substrings (e.g. CALENTER matching ALE, JAMESON STOUT EDITION)
-    spirit_keywords = ["RUM", "WHISKY", "WHISKEY", "SCOTCH", "VODKA", "BRANDY", "GIN", "TEQUILA", "LIQUEUR", "WINE", "JAMESON"]
-    if any(re.search(r'\b' + sk + r'\b', p) for sk in spirit_keywords) or any(re.search(r'\b' + sk + r'\b', c) for sk in spirit_keywords):
-        return "IMFL"
-
-    # 3. Explicit Beer indicator in name or excise category
-    if "BEER" in p or "BEER" in c:
-        return "BEER"
-
-    # 4. Known Beer & RTD brands
-    beer_keywords = [
-        "DRAUGHT", "LAGER", "PILSNER", "CIDER", "WHEAT BEER",
-        "BIRA", "KINGFISHER", "TUBORG", "CARLSBERG", "BUDWEISER", "HE-MAN",
-        "GODFATHER", "SIMBA", "CORONA", "HEINEKEN", "FOSTERS", "FOSTER`S", "BREEZER",
-        "BACARDI BREEZER", "HAYWARDS 5000", "KNOCK OUT", "KALYANI", "BLACK FORT",
-        "STERREN", "HUNTER", "BROCODE", "WHITE RHINO",
-        "LONE WOLF", "SIX FIELDS", "MACH 11", "HOEGAARDEN", "STELLA", "MILLER",
-        "PREMIUM LAGER"
-    ]
-    if any(k in c or k in p for k in beer_keywords):
-        return "BEER"
-
-    # 5. Short beer words using strict word boundaries (\bALE\b, \bSTOUT\b)
-    if re.search(r'\b(ALE|STOUT)\b', p) or re.search(r'\b(ALE|STOUT)\b', c):
-        return "BEER"
-
-    return "IMFL"
+    return _classify_product_category(b, c, p)
 
 @app.get("/api/godown/monthly-summary")
 async def get_godown_monthly_summary(request: Request):
@@ -1137,7 +1445,9 @@ async def get_godown_monthly_summary(request: Request):
             tot_eq = c + eq
             mrp_val = float(rec.get("Total MRP") or 0)
             cat = get_cat(rec)
-            brand_name = rec.get("Product Name") or "Unknown Brand"
+            raw_bn = str(rec.get("Product Name") or "Unknown Brand").strip()
+            _ck_ms, _fam_ms = resolve_canonical_brand(raw_bn, _load_brand_aliases(config_dir))
+            brand_name = _fam_ms or clean_brand_display_name(raw_bn)
             party_name = rec.get("Retailer Name") or "Unknown Licensee"
 
             dispatched_cases += c
@@ -1504,7 +1814,8 @@ async def save_godown_reconciliation(request: Request):
     })
 
 _MOVEMENT_RESPONSE_CACHE: "OrderedDict[Tuple, bytes]" = OrderedDict()
-_MOVEMENT_CACHE_MAX = 4
+_MOVEMENT_CACHE_MAX = 8
+_MOVEMENT_CACHE_MAX_BYTES = 2_500_000  # Never pin multi-MB Month permit dumps in 512MB VM RAM
 
 def _get_portal_last_updated_meta(config_dir: str, fallback_mtime: float = 0.0) -> Dict[str, Any]:
     """
@@ -1562,12 +1873,13 @@ async def get_movement_analytics(
     date: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    refresh: bool = False
+    refresh: bool = False,
+    include_permits: bool = True
 ):
     """
     Unified multi-horizon (Day / Week / Month / Custom Range) product and sales movement engine.
-    Calculates exact bottle-to-case volumes, MRPs, brand SKUs, pack formats, party sales,
-    and period-over-period trend deltas with zero mathematical mutation.
+    Pass include_permits=false on Overview/Products/Retailers/Godown to skip the raw SKU ledger
+    (cutting Month payloads from ~27MB to ~180KB and preventing 512MB VM OOM kills).
     """
     user = auth.get_current_user(request)
     if not user:
@@ -1580,29 +1892,64 @@ async def get_movement_analytics(
     }
 
     encoded_json = await run_in_threadpool(
-        _compute_movement_analytics_sync, mode, date, start_date, end_date, refresh
+        _compute_movement_analytics_sync, mode, date, start_date, end_date, refresh, include_permits
     )
     return Response(content=encoded_json, media_type="application/json", headers=no_cache_headers)
+
+
+@app.get("/api/analytics/permits")
+async def get_horizon_permits(
+    request: Request,
+    mode: str = "day",
+    date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+):
+    """
+    Lazy-loaded raw permit ledger endpoint used by the Indents workspace and Excel export
+    when /api/analytics/movement was fetched with include_permits=false.
+    """
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    no_cache_headers = {
+        "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0"
+    }
+
+    encoded_json = await run_in_threadpool(
+        _compute_permits_only_sync, mode, date, start_date, end_date
+    )
+    return Response(content=encoded_json, media_type="application/json", headers=no_cache_headers)
+
 
 def _compute_movement_analytics_sync(
     mode: str = "day",
     date: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    force_refresh: bool = False
+    force_refresh: bool = False,
+    include_permits: bool = True
 ) -> bytes:
     config_dir = automation_utils.get_data_dir()
-    try:
-        ds_res = datastore_sync.sync_from_github_datastore(config_dir, force=force_refresh)
-        if ds_res.get("updated_files"):
-            _FILE_RECORDS_CACHE.clear()
-            _RECONCILED_PENDING_CACHE.clear()
-            _MOVEMENT_RESPONSE_CACHE.clear()
-    except Exception as e_ds:
-        print(f"⚠️ On-demand data-store check warning: {e_ds}")
+    if force_refresh:
+        try:
+            ds_res = datastore_sync.sync_from_github_datastore(config_dir, force=True)
+            if ds_res.get("updated_files"):
+                _FILE_RECORDS_CACHE.clear()
+                _FILE_COMPLETED_IIDS_CACHE.clear()
+                _RECONCILED_PENDING_CACHE.clear()
+                _MOVEMENT_RESPONSE_CACHE.clear()
+        except Exception as e_ds:
+            print(f"⚠️ On-demand data-store check warning: {e_ds}")
+    else:
+        # Never block HTTP requests waiting on GitHub network I/O; check incrementally in background
+        _trigger_async_datastore_sync(config_dir)
 
     cache_sig = _get_movement_cache_signature(config_dir)
-    cache_key = ((mode or "day").lower().strip(), date or "", start_date or "", end_date or "", cache_sig)
+    cache_key = ((mode or "day").lower().strip(), date or "", start_date or "", end_date or "", bool(include_permits), cache_sig)
     if not force_refresh:
         cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
         if cached_bytes is not None:
@@ -1613,6 +1960,7 @@ def _compute_movement_analytics_sync(
 
     recon_data = load_normalized_godown_recon(config_dir)
     sku_rates = get_cached_sku_rates(config_dir)
+    cost_catalog_data = get_cached_cost_catalog(config_dir)
 
     # 1. Index all latest backups by date
     backup_files = glob.glob(os.path.join(config_dir, "backup_permits_*.json"))
@@ -1733,7 +2081,16 @@ def _compute_movement_analytics_sync(
     except Exception:
         total_orders_since = ""
 
-    # 3. Deduplicate completed dispatches across all backups
+    # 3. Deduplicate completed dispatches across backups using persisted lite index
+    # Files completely outside [min_full_key, max_full_key] are served from _FILE_LITE_INDEX
+    # without reading/parsing multi-MB JSON from disk, preserving 100% exact all-time counts and canonical spellings.
+    month_ym_start = monthly_ym + "01"
+    month_ym_end = monthly_ym + "31"
+    min_full_key = min(start_key, prev_start_key, month_start_key, month_ym_start, c30_start_key, rolling_start_key)
+    max_full_key = max(end_key, prev_end_key, anchor_key, month_ym_end, rolling_end_key)
+
+    brand_alias_map = _load_brand_aliases(config_dir)
+    canonical_raw_freq: Dict[str, Dict[str, int]] = {}
     completed_in_horizon: List[Tuple[Dict[str, Any], str]] = []
     completed_in_prev: List[Tuple[Dict[str, Any], str]] = []
     completed_in_mtd: List[Tuple[Dict[str, Any], str]] = []
@@ -1744,9 +2101,28 @@ def _compute_movement_analytics_sync(
     rolling_brand_by_day: Dict[str, Dict[str, float]] = {}
     rolling_cat_by_day: Dict[str, Dict[str, float]] = {}
     unique_completed_pkeys = set()
+    lite_index_dirty = False
 
     for f_date_key, finfo in by_date.items():
-        records = get_cached_backup_records(finfo["filepath"])
+        fpath = finfo["filepath"]
+        lite, was_new = _get_file_lite_entry(fpath, f_date_key, config_dir)
+        if was_new:
+            lite_index_dirty = True
+
+        # Always merge all-time retailer order IDs and canonical brand frequencies from lite entry
+        for pt_n, pids in (lite.get("party_pids") or {}).items():
+            party_total_order_ids.setdefault(pt_n, set()).update(pids)
+        for rb_n, cnt in (lite.get("brand_raw_freq") or {}).items():
+            ck_l, _ = resolve_canonical_brand(rb_n, brand_alias_map)
+            fb_l = canonical_raw_freq.setdefault(ck_l, {})
+            fb_l[rb_n] = fb_l.get(rb_n, 0) + cnt
+
+        # Skip full JSON read if no effective date in this file falls inside any active analytics window
+        eff_dates_in_file = lite.get("eff_dates") or ()
+        if not any(min_full_key <= ed <= max_full_key for ed in eff_dates_in_file):
+            continue
+
+        records = get_cached_backup_records(fpath)
         for raw_rec in records:
             if str(raw_rec.get("Status") or "").strip().upper() != "COMPLETED":
                 continue
@@ -1761,25 +2137,24 @@ def _compute_movement_analytics_sync(
                 continue
             unique_completed_pkeys.add(pkey)
             eff_k = get_record_effective_date_key(raw_rec, default_date_key=f_date_key)
-            rec = dict(raw_rec)
+
             if start_key <= eff_k <= end_key:
-                completed_in_horizon.append((rec, eff_k))
+                completed_in_horizon.append((dict(raw_rec), eff_k))
             elif prev_start_key <= eff_k <= prev_end_key:
-                completed_in_prev.append((rec, eff_k))
+                completed_in_prev.append((raw_rec, eff_k))
 
             if month_start_key <= eff_k <= anchor_key:
-                completed_in_mtd.append((rec, eff_k))
+                completed_in_mtd.append((raw_rec, eff_k))
 
-            pt_name_all = rec.get("Retailer Name") or rec.get("Licensee Name") or "Unknown Licensee"
-            pt_pid_all = str(rec.get("Permit Number") or rec.get("Transit Pass") or rec.get("Indent Number") or "").strip()
-            if pt_pid_all:
-                party_total_order_ids.setdefault(pt_name_all, set()).add(pt_pid_all)
-                if eff_k[:6] == monthly_ym:
+            if eff_k[:6] == monthly_ym:
+                pt_name_all = raw_rec.get("Retailer Name") or raw_rec.get("Licensee Name") or "Unknown Licensee"
+                pt_pid_all = str(raw_rec.get("Permit Number") or raw_rec.get("Transit Pass") or raw_rec.get("Indent Number") or "").strip()
+                if pt_pid_all:
                     party_month_order_ids.setdefault(pt_name_all, set()).add(pt_pid_all)
                     party_month_dispatched_ids.setdefault(pt_name_all, set()).add(pt_pid_all)
 
             if c30_start_key <= eff_k <= end_key:
-                pt_name = pt_name_all
+                pt_name = raw_rec.get("Retailer Name") or raw_rec.get("Licensee Name") or "Unknown Licensee"
                 if pt_name not in party_cadence_map:
                     party_cadence_map[pt_name] = {"days": set(), "last_order": ""}
                 party_cadence_map[pt_name]["days"].add(eff_k)
@@ -1789,18 +2164,22 @@ def _compute_movement_analytics_sync(
             # Accumulate per-day brand & category volume across rolling 35-day window (up to rolling_end_key)
             # so partial months (e.g. 2nd of the month) still get a true 10-operating-day moving average
             if rolling_start_key <= eff_k <= rolling_end_key:
-                rc_cases = float(rec.get("Cases") or 0)
-                rc_btls = int(rec.get("Bottles") or 0)
-                rc_pack = str(rec.get("Pack Size") or rec.get("Size") or "Unknown")
-                rc_bpc = automation_utils.get_bottles_per_case(rec.get("Size"), pack_size=rc_pack)
+                rc_cases = float(raw_rec.get("Cases") or 0)
+                rc_btls = int(raw_rec.get("Bottles") or 0)
+                rc_pack = str(raw_rec.get("Pack Size") or raw_rec.get("Size") or "Unknown")
+                rc_bpc = automation_utils.get_bottles_per_case(raw_rec.get("Size"), pack_size=rc_pack)
                 rc_eq = rc_cases + ((rc_btls / rc_bpc) if rc_bpc > 0 else 0.0)
                 if rc_eq > 0:
-                    rb_name = str(rec.get("Product Name") or "Unknown Product").strip()
-                    rc_cat = get_product_category(rec)
+                    raw_b_all = str(raw_rec.get("Product Name") or "Unknown Brand").strip()
+                    ck_all, _ = resolve_canonical_brand(raw_b_all, brand_alias_map)
+                    rc_cat = get_product_category(raw_rec)
                     day_bmap = rolling_brand_by_day.setdefault(eff_k, {})
-                    day_bmap[rb_name] = day_bmap.get(rb_name, 0.0) + rc_eq
+                    day_bmap[ck_all] = day_bmap.get(ck_all, 0.0) + rc_eq
                     day_cmap = rolling_cat_by_day.setdefault(eff_k, {})
                     day_cmap[rc_cat] = day_cmap.get(rc_cat, 0.0) + rc_eq
+
+    if lite_index_dirty:
+        _persist_lite_index(config_dir)
 
     # Calculate Month-to-Date (MTD) totals
     mtd_tot_cases = 0.0
@@ -1886,6 +2265,10 @@ def _compute_movement_analytics_sync(
     summary_bottles_only = 0
     summary_dispatched_cs_eq = 0.0
     summary_mrp = 0.0
+    summary_bond_basic = 0.0
+    summary_true_mrp = 0.0
+    summary_excise_tax = 0.0
+    summary_priced_cases = 0.0
     summary_bl = 0.0
     summary_lpl = 0.0
 
@@ -1902,6 +2285,22 @@ def _compute_movement_analytics_sync(
     cat_permits_sets = {"BEER": set(), "IMFL": set(), "CS": set()}
     cat_pending_permits_sets = {"BEER": set(), "IMFL": set(), "CS": set()}
 
+    canonical_display_cache: Dict[str, str] = {}
+
+    def get_canonical_brand_info(raw_prod_name: Any) -> Tuple[str, str, bool]:
+        raw_str = str(raw_prod_name or "Unknown Brand").strip() or "Unknown Brand"
+        ck, fam_disp = resolve_canonical_brand(raw_str, brand_alias_map)
+        if fam_disp:
+            return (ck, fam_disp, True)
+        if ck not in canonical_display_cache:
+            freqs = canonical_raw_freq.get(ck)
+            if freqs:
+                best_raw = max(freqs.items(), key=lambda kv: kv[1])[0]
+                canonical_display_cache[ck] = clean_brand_display_name(best_raw)
+            else:
+                canonical_display_cache[ck] = clean_brand_display_name(raw_str)
+        return (ck, canonical_display_cache[ck], False)
+
     for rec, eff_k in completed_in_horizon:
         c = float(rec.get("Cases") or 0)
         b = int(rec.get("Bottles") or 0)
@@ -1913,7 +2312,8 @@ def _compute_movement_analytics_sync(
         bl_val = float(rec.get("Bulk Litres") or 0)
         lpl_val = float(rec.get("LPL") or 0)
         cat = get_product_category(rec)
-        b_name = rec.get("Product Name") or "Unknown Brand"
+        raw_b_name = str(rec.get("Product Name") or "Unknown Brand").strip() or "Unknown Brand"
+        b_key, b_name, b_is_family = get_canonical_brand_info(raw_b_name)
         p_name = rec.get("Retailer Name") or rec.get("Licensee Name") or "Unknown Licensee"
         dist = rec.get("District") or rec.get("Destination District") or ""
 
@@ -1924,6 +2324,14 @@ def _compute_movement_analytics_sync(
         summary_mrp += mrp_val
         summary_bl += bl_val
         summary_lpl += lpl_val
+
+        # Read-time official printindent / catalog cost enrichment (never mutates backup files)
+        rec_cost = cost_cat.enrich_record_with_costs(rec, cost_catalog_data, brand_aliases=brand_alias_map)
+        if rec_cost["has_cost"]:
+            summary_bond_basic += rec_cost["basic_total"]
+            summary_true_mrp += rec_cost["true_mrp_total"]
+            summary_excise_tax += rec_cost["total_tax"]
+            summary_priced_cases += tot_eq
 
         p_id = rec.get("Permit Number") or rec.get("Transit Pass") or rec.get("Indent Number")
         if p_id:
@@ -1960,10 +2368,12 @@ def _compute_movement_analytics_sync(
             cb["bulk_litres"] += bl_val
             cb["lpl"] += lpl_val
 
-        # Update brand map
-        if b_name not in brand_map:
-            brand_map[b_name] = {
+        # Update brand map (keyed by canonical brand key; retains per-variant portal breakdown)
+        if b_key not in brand_map:
+            brand_map[b_key] = {
                 "name": b_name,
+                "canonical_key": b_key,
+                "is_family": b_is_family,
                 "category": cat,
                 "dispatched_cases": 0.0,
                 "cases_only": 0.0,
@@ -1971,17 +2381,27 @@ def _compute_movement_analytics_sync(
                 "pending_cases": 0.0,
                 "pending_bottles": 0,
                 "total_mrp": 0.0,
+                "bond_basic_total": 0.0,
+                "true_mrp_total": 0.0,
+                "excise_tax_total": 0.0,
+                "priced_bottles": 0.0,
                 "bulk_litres": 0.0,
                 "lpl": 0.0,
                 "pack_breakdown": {},
+                "variants": {},
                 "top_buyers_dict": {},
                 "daily_cases": {dk: 0.0 for dk in daily_series_map.keys()}
             }
-        bm = brand_map[b_name]
+        bm = brand_map[b_key]
         bm["dispatched_cases"] += tot_eq
         bm["cases_only"] += c
         bm["bottles"] += b
         bm["total_mrp"] += mrp_val
+        if rec_cost["has_cost"]:
+            bm["bond_basic_total"] += rec_cost["basic_total"]
+            bm["true_mrp_total"] += rec_cost["true_mrp_total"]
+            bm["excise_tax_total"] += rec_cost["total_tax"]
+            bm["priced_bottles"] += rec_cost["total_bottles"]
         bm["bulk_litres"] += bl_val
         bm["lpl"] += lpl_val
         if eff_k in bm["daily_cases"]:
@@ -1990,10 +2410,45 @@ def _compute_movement_analytics_sync(
         # Pack breakdown under brand
         s_clean = normalize_pack_size(pack_size, rec.get("Size"))
         if s_clean not in bm["pack_breakdown"]:
-            bm["pack_breakdown"][s_clean] = {"cases": 0.0, "bottles": 0, "mrp": 0.0, "pending_cases": 0.0, "pending_bottles": 0}
-        bm["pack_breakdown"][s_clean]["cases"] += tot_eq
-        bm["pack_breakdown"][s_clean]["bottles"] += b
-        bm["pack_breakdown"][s_clean]["mrp"] += mrp_val
+            bm["pack_breakdown"][s_clean] = {
+                "cases": 0.0, "bottles": 0, "mrp": 0.0, "pending_cases": 0.0, "pending_bottles": 0,
+                "has_cost": False, "basic_per_bottle": 0.0, "basic_per_case": 0.0,
+                "mrp_per_bottle": 0.0, "mrp_per_case": 0.0, "bond_basic_total": 0.0,
+                "true_mrp_total": 0.0, "brand_code": ""
+            }
+        pb = bm["pack_breakdown"][s_clean]
+        pb["cases"] += tot_eq
+        pb["bottles"] += b
+        pb["mrp"] += mrp_val
+        if rec_cost["has_cost"]:
+            pb["has_cost"] = True
+            pb["basic_per_bottle"] = rec_cost["basic_per_bottle"]
+            pb["basic_per_case"] = rec_cost["basic_per_case"]
+            pb["mrp_per_bottle"] = rec_cost["mrp_per_bottle"]
+            pb["mrp_per_case"] = rec_cost["mrp_per_case"]
+            pb["bond_basic_total"] += rec_cost["basic_total"]
+            pb["true_mrp_total"] += rec_cost["true_mrp_total"]
+            if rec_cost["brand_code"]:
+                pb["brand_code"] = rec_cost["brand_code"]
+
+        # Track exact raw portal variant breakdown inside this canonical brand
+        vinfo = bm["variants"].get(raw_b_name)
+        if vinfo is None:
+            vinfo = {
+                "raw_name": raw_b_name,
+                "display_name": clean_brand_display_name(raw_b_name),
+                "dispatched_cases": 0.0,
+                "pending_cases": 0.0,
+                "bottles": 0,
+                "pending_bottles": 0,
+                "mrp": 0.0,
+                "packs": set(),
+            }
+            bm["variants"][raw_b_name] = vinfo
+        vinfo["dispatched_cases"] += tot_eq
+        vinfo["bottles"] += b
+        vinfo["mrp"] += mrp_val
+        vinfo["packs"].add(s_clean)
 
         # Top buyers under brand
         if p_name not in bm["top_buyers_dict"]:
@@ -2063,7 +2518,8 @@ def _compute_movement_analytics_sync(
         tot_eq = c + eq
         mrp_val = float(prec.get("Total MRP") or 0)
         cat = get_product_category(prec)
-        b_name = prec.get("Product Name") or "Unknown Brand"
+        raw_b_name = str(prec.get("Product Name") or "Unknown Brand").strip() or "Unknown Brand"
+        b_key, b_name, b_is_family = get_canonical_brand_info(raw_b_name)
         p_name = prec.get("Retailer Name") or prec.get("Licensee Name") or "Unknown Licensee"
         dist = prec.get("District") or prec.get("Destination District") or ""
 
@@ -2082,9 +2538,11 @@ def _compute_movement_analytics_sync(
             cat_breakdown[cat]["pending_mrp"] += mrp_val
 
         # Update brand pending
-        if b_name not in brand_map:
-            brand_map[b_name] = {
+        if b_key not in brand_map:
+            brand_map[b_key] = {
                 "name": b_name,
+                "canonical_key": b_key,
+                "is_family": b_is_family,
                 "category": cat,
                 "dispatched_cases": 0.0,
                 "cases_only": 0.0,
@@ -2092,23 +2550,47 @@ def _compute_movement_analytics_sync(
                 "pending_cases": 0.0,
                 "pending_bottles": 0,
                 "total_mrp": 0.0,
+                "bond_basic_total": 0.0,
+                "true_mrp_total": 0.0,
+                "excise_tax_total": 0.0,
+                "priced_bottles": 0.0,
                 "bulk_litres": 0.0,
                 "lpl": 0.0,
                 "pack_breakdown": {},
+                "variants": {},
                 "top_buyers_dict": {},
                 "daily_cases": {dk: 0.0 for dk in daily_series_map.keys()}
             }
-        brand_map[b_name]["pending_cases"] += tot_eq
-        brand_map[b_name]["pending_bottles"] += b
+        bm_p = brand_map[b_key]
+        bm_p["pending_cases"] += tot_eq
+        bm_p["pending_bottles"] += b
 
         # Also track pending volume per pack size under brand_map for complete bifurcation
         s_clean_pending = normalize_pack_size(pack_size, prec.get("Size"))
-        if s_clean_pending not in brand_map[b_name]["pack_breakdown"]:
-            brand_map[b_name]["pack_breakdown"][s_clean_pending] = {
+        if s_clean_pending not in bm_p["pack_breakdown"]:
+            bm_p["pack_breakdown"][s_clean_pending] = {
                 "cases": 0.0, "bottles": 0, "mrp": 0.0, "pending_cases": 0.0, "pending_bottles": 0
             }
-        brand_map[b_name]["pack_breakdown"][s_clean_pending]["pending_cases"] += tot_eq
-        brand_map[b_name]["pack_breakdown"][s_clean_pending]["pending_bottles"] += b
+        bm_p["pack_breakdown"][s_clean_pending]["pending_cases"] += tot_eq
+        bm_p["pack_breakdown"][s_clean_pending]["pending_bottles"] += b
+
+        # Track pending volume per raw portal variant
+        pvinfo = bm_p["variants"].get(raw_b_name)
+        if pvinfo is None:
+            pvinfo = {
+                "raw_name": raw_b_name,
+                "display_name": clean_brand_display_name(raw_b_name),
+                "dispatched_cases": 0.0,
+                "pending_cases": 0.0,
+                "bottles": 0,
+                "pending_bottles": 0,
+                "mrp": 0.0,
+                "packs": set(),
+            }
+            bm_p["variants"][raw_b_name] = pvinfo
+        pvinfo["pending_cases"] += tot_eq
+        pvinfo["pending_bottles"] += b
+        pvinfo["packs"].add(s_clean_pending)
 
         # Update party pending
         if p_name not in party_map:
@@ -2136,12 +2618,14 @@ def _compute_movement_analytics_sync(
             if prec_eff_k[:6] == monthly_ym:
                 party_month_order_ids.setdefault(p_name, set()).add(p_id_pending_clean)
 
-        # Warehouse pick-list aggregation
+        # Warehouse pick-list aggregation (keyed by canonical brand so same physical carton is not split)
         s_clean = normalize_pack_size(pack_size, prec.get("Size"))
-        pick_k = (b_name, s_clean, cat)
+        pick_k = (b_key, s_clean, cat)
         if pick_k not in pending_pick_dict:
             pending_pick_dict[pick_k] = {
                 "brand_name": b_name,
+                "canonical_key": b_key,
+                "raw_names_set": set(),
                 "pack_size": s_clean,
                 "category": cat,
                 "cases": 0.0,
@@ -2151,6 +2635,7 @@ def _compute_movement_analytics_sync(
                 "licensees_set": set()
             }
         pp = pending_pick_dict[pick_k]
+        pp["raw_names_set"].add(raw_b_name)
         pp["cases"] += c
         pp["bottles"] += b
         pp["total_cases_eq"] += tot_eq
@@ -2159,9 +2644,11 @@ def _compute_movement_analytics_sync(
 
     # Convert pending pick-list to sorted list
     pending_pick_list = []
-    for (b_name, s_clean, cat), pinfo in pending_pick_dict.items():
+    for (b_key_p, s_clean, cat), pinfo in pending_pick_dict.items():
         pending_pick_list.append({
-            "brand_name": b_name,
+            "brand_name": pinfo["brand_name"],
+            "canonical_key": b_key_p,
+            "raw_names": sorted(pinfo["raw_names_set"]),
             "pack_size": s_clean,
             "category": cat,
             "cases": round(pinfo["cases"], 2),
@@ -2226,7 +2713,8 @@ def _compute_movement_analytics_sync(
 
     # Finalize brands_full
     brands_full = []
-    for b_name, binfo in brand_map.items():
+    for b_key, binfo in brand_map.items():
+        b_name = binfo["name"]
         c_eq = round(binfo["dispatched_cases"], 2)
         p_eq = round(binfo["pending_cases"], 2)
         top_buyers_list = [
@@ -2244,19 +2732,52 @@ def _compute_movement_analytics_sync(
                 "bottles": v.get("bottles", 0),
                 "mrp": round(v.get("mrp", 0.0), 2),
                 "pending_cases": round(v.get("pending_cases", 0.0), 2),
-                "pending_bottles": v.get("pending_bottles", 0)
+                "pending_bottles": v.get("pending_bottles", 0),
+                "has_cost": bool(v.get("has_cost", False)),
+                "basic_per_bottle": round(v.get("basic_per_bottle", 0.0), 2),
+                "basic_per_case": round(v.get("basic_per_case", 0.0), 2),
+                "mrp_per_bottle": round(v.get("mrp_per_bottle", 0.0), 2),
+                "mrp_per_case": round(v.get("mrp_per_case", 0.0), 2),
+                "bond_basic_total": round(v.get("bond_basic_total", 0.0), 2),
+                "true_mrp_total": round(v.get("true_mrp_total", 0.0), 2),
+                "brand_code": v.get("brand_code", "")
             }
             for k, v in sorted_packs
         }
+        sorted_variants = sorted(
+            binfo["variants"].values(),
+            key=lambda v: (v.get("dispatched_cases", 0.0), v.get("pending_cases", 0.0)),
+            reverse=True
+        )
+        variant_breakdown = [
+            {
+                "name": v["raw_name"],
+                "display_name": v["display_name"],
+                "dispatched_cases": round(v["dispatched_cases"], 2),
+                "pending_cases": round(v["pending_cases"], 2),
+                "bottles": v["bottles"],
+                "pending_bottles": v["pending_bottles"],
+                "mrp": round(v["mrp"], 2),
+                "share_pct": round((v["dispatched_cases"] / c_eq) * 100, 1) if c_eq > 0 else 0.0,
+                "packs": sorted(v["packs"]),
+            }
+            for v in sorted_variants
+        ]
+        raw_names_list = [v["name"] for v in variant_breakdown]
         sparkline = [round(binfo["daily_cases"][d["date_key"]], 1) for d in daily_series]
         period_vel = round(c_eq / effective_days, 1) if effective_days > 0 else 0.0
-        roll_series = [round(rolling_brand_by_day.get(rdk, {}).get(b_name, 0.0), 1) for rdk in rolling_op_keys]
-        roll_cases_total = round(sum(rolling_brand_by_day.get(rdk, {}).get(b_name, 0.0) for rdk in rolling_op_keys), 2)
+        roll_series = [round(rolling_brand_by_day.get(rdk, {}).get(b_key, 0.0), 1) for rdk in rolling_op_keys]
+        roll_cases_total = round(sum(rolling_brand_by_day.get(rdk, {}).get(b_key, 0.0) for rdk in rolling_op_keys), 2)
         roll_vel = round(roll_cases_total / rolling_window_days, 1) if rolling_window_days > 0 else 0.0
         vel_vs_avg_pct = round(((period_vel - roll_vel) / roll_vel) * 100, 1) if roll_vel > 0 else None
 
         brands_full.append({
             "name": b_name,
+            "canonical_key": b_key,
+            "is_family": bool(binfo.get("is_family", False)),
+            "raw_names": raw_names_list,
+            "variant_count": len(variant_breakdown),
+            "variant_breakdown": variant_breakdown,
             "category": binfo["category"],
             "dispatched_cases": c_eq,
             "cases_only": round(binfo["cases_only"], 2),
@@ -2264,6 +2785,12 @@ def _compute_movement_analytics_sync(
             "pending_cases": p_eq,
             "pending_bottles": binfo["pending_bottles"],
             "total_mrp": round(binfo["total_mrp"], 2),
+            "bond_basic_total": round(binfo.get("bond_basic_total", 0.0), 2),
+            "true_mrp_total": round(binfo.get("true_mrp_total", 0.0), 2),
+            "excise_tax_total": round(binfo.get("excise_tax_total", 0.0), 2),
+            "has_cost": bool(binfo.get("priced_bottles", 0.0) > 0),
+            "avg_basic_per_bottle": round(binfo.get("bond_basic_total", 0.0) / binfo["priced_bottles"], 2) if binfo.get("priced_bottles", 0.0) > 0 else 0.0,
+            "avg_mrp_per_bottle": round(binfo.get("true_mrp_total", 0.0) / binfo["priced_bottles"], 2) if binfo.get("priced_bottles", 0.0) > 0 else 0.0,
             "bulk_litres": round(binfo["bulk_litres"], 2),
             "lpl": round(binfo["lpl"], 2),
             "velocity_per_day": period_vel,
@@ -2386,12 +2913,28 @@ def _compute_movement_analytics_sync(
     delta_mrp_pct = round(((summary_mrp - prev_tot_mrp) / prev_tot_mrp) * 100, 1) if prev_tot_mrp > 0 else None
     delta_permits_pct = round(((len(permits_set) - len(prev_permits_set)) / len(prev_permits_set)) * 100, 1) if len(prev_permits_set) > 0 else None
 
-    # 10. Compile raw permit items for ledger (canonicalize Pack Size on shallow copies without mutating cached files)
+    # 10. Compile raw permit items for ledger (skipped when include_permits=False to save ~27MB RAM & bandwidth)
     all_permits_raw = []
-    for raw_item in ([r for r, _ in completed_in_horizon] + pending_in_horizon):
-        item_copy = dict(raw_item)
-        item_copy["Pack Size"] = normalize_pack_size(item_copy.get("Pack Size"), item_copy.get("Size"))
-        all_permits_raw.append(item_copy)
+    if include_permits:
+        for raw_item in ([r for r, _ in completed_in_horizon] + pending_in_horizon):
+            item_copy = dict(raw_item)
+            item_copy["Pack Size"] = normalize_pack_size(item_copy.get("Pack Size"), item_copy.get("Size"))
+            p_ck, p_disp, _ = get_canonical_brand_info(item_copy.get("Product Name"))
+            item_copy["Canonical Brand"] = p_disp
+            item_copy["Canonical Brand Key"] = p_ck
+            rc = cost_cat.enrich_record_with_costs(item_copy, cost_catalog_data, brand_aliases=brand_alias_map)
+            if rc["has_cost"]:
+                item_copy["Basic Per Bottle"] = rc["basic_per_bottle"]
+                item_copy["Basic Per Case"] = rc["basic_per_case"]
+                item_copy["Basic Amount"] = rc["basic_total"]
+                item_copy["Ad Valorem Levy"] = rc["ad_valorem_total"]
+                item_copy["VAT Amount"] = rc["vat_total"]
+                item_copy["TPF Amount"] = rc["tpf_total"]
+                item_copy["Unit MRP"] = rc["mrp_per_bottle"]
+                item_copy["True Total MRP"] = rc["true_mrp_total"]
+                item_copy["Brand Code"] = rc["brand_code"]
+                item_copy["Cost Source"] = rc["cost_source"]
+            all_permits_raw.append(item_copy)
 
     portal_meta = _get_portal_last_updated_meta(config_dir, fallback_mtime=cache_sig[1])
 
@@ -2400,6 +2943,7 @@ def _compute_movement_analytics_sync(
         "last_updated_full": portal_meta["last_updated_full"],
         "last_updated_ts": portal_meta["last_updated_ts"],
         "last_updated_iso": portal_meta["last_updated_iso"],
+        "permits_omitted": not include_permits,
         "horizon": {
             "mode": mode,
             "anchor_date": anchor_dt.strftime("%Y-%m-%d"),
@@ -2425,6 +2969,11 @@ def _compute_movement_analytics_sync(
             "active_parties_count": len(party_map),
             "total_mrp": round(summary_mrp, 2),
             "pending_mrp": round(summary_pending_mrp, 2),
+            "bond_basic_total": round(summary_bond_basic, 2),
+            "true_mrp_total": round(summary_true_mrp, 2),
+            "total_excise_tax": round(summary_excise_tax, 2),
+            "priced_cases": round(summary_priced_cases, 2),
+            "cost_coverage_pct": round((summary_priced_cases / summary_tot_cases) * 100, 1) if summary_tot_cases > 0 else 0.0,
             "bulk_litres": round(summary_bl, 2),
             "lpl": round(summary_lpl, 2),
             "avg_case_price": round(summary_mrp / summary_tot_cases, 2) if summary_tot_cases > 0 else 0.0,
@@ -2459,11 +3008,172 @@ def _compute_movement_analytics_sync(
     }
 
     encoded = json.dumps(result_payload, separators=(",", ":")).encode("utf-8")
-    _MOVEMENT_RESPONSE_CACHE[cache_key] = encoded
-    _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
-    while len(_MOVEMENT_RESPONSE_CACHE) > _MOVEMENT_CACHE_MAX:
-        _MOVEMENT_RESPONSE_CACHE.popitem(last=False)
+    if len(encoded) <= _MOVEMENT_CACHE_MAX_BYTES:
+        _MOVEMENT_RESPONSE_CACHE[cache_key] = encoded
+        _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+        while len(_MOVEMENT_RESPONSE_CACHE) > _MOVEMENT_CACHE_MAX:
+            _MOVEMENT_RESPONSE_CACHE.popitem(last=False)
     return encoded
+
+
+def _compute_permits_only_sync(
+    mode: str = "day",
+    date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+) -> bytes:
+    """
+    Fast, low-RAM permit ledger builder for /api/analytics/permits.
+    Uses _FILE_LITE_INDEX to only read backup files whose effective dates intersect [start_key, end_key].
+    """
+    config_dir = automation_utils.get_data_dir()
+    sku_rates = get_cached_sku_rates(config_dir)
+    brand_alias_map = _load_brand_aliases(config_dir)
+
+    backup_files = [
+        f for f in glob.glob(os.path.join(config_dir, "backup_permits_*.json"))
+        if "latest.json" not in f
+    ]
+    by_date: Dict[str, Dict[str, Any]] = {}
+    for filepath in backup_files:
+        basename = os.path.basename(filepath)
+        ts = basename.replace("backup_permits_", "").replace(".json", "")
+        date_key = ts.split("_")[0]
+        if not date_key.isdigit() or len(date_key) != 8 or date_key < "20260101":
+            continue
+        try:
+            mtime = os.path.getmtime(filepath)
+        except Exception:
+            mtime = 0
+        if date_key not in by_date or ts > by_date[date_key].get("ts", "") or (ts == by_date[date_key].get("ts", "") and mtime > by_date[date_key]["mtime"]):
+            by_date[date_key] = {"filepath": filepath, "filename": basename, "mtime": mtime, "ts": ts}
+
+    sorted_available_dates = sorted(by_date.keys())
+    latest_avail_key = sorted_available_dates[-1] if sorted_available_dates else get_now_ist().strftime("%Y%m%d")
+
+    mode = (mode or "day").lower().strip()
+    if mode not in ("day", "week", "month", "range"):
+        mode = "day"
+
+    anchor_dt = parse_flexible_date(date)
+    if not anchor_dt:
+        anchor_dt = parse_flexible_date(latest_avail_key) or get_now_ist()
+
+    if mode == "day":
+        h_start_dt = anchor_dt
+        h_end_dt = anchor_dt
+    elif mode == "week":
+        h_end_dt = anchor_dt
+        h_start_dt = h_end_dt - timedelta(days=6)
+    elif mode == "month":
+        h_start_dt = anchor_dt.replace(day=1)
+        next_m = (h_start_dt.replace(day=28) + timedelta(days=4)).replace(day=1)
+        h_end_dt = next_m - timedelta(days=1)
+    else:
+        parsed_s = parse_flexible_date(start_date)
+        parsed_e = parse_flexible_date(end_date)
+        if not parsed_s or not parsed_e:
+            parsed_e = anchor_dt
+            parsed_s = parsed_e - timedelta(days=6)
+        if parsed_s > parsed_e:
+            parsed_s, parsed_e = parsed_e, parsed_s
+        h_start_dt = parsed_s
+        h_end_dt = parsed_e
+
+    start_key = h_start_dt.strftime("%Y%m%d")
+    end_key = h_end_dt.strftime("%Y%m%d")
+
+    canonical_raw_freq: Dict[str, Dict[str, int]] = {}
+    completed_in_horizon: List[Dict[str, Any]] = []
+    unique_completed_pkeys: Set[str] = set()
+    lite_index_dirty = False
+
+    for f_date_key, finfo in by_date.items():
+        fpath = finfo["filepath"]
+        lite, was_new = _get_file_lite_entry(fpath, f_date_key, config_dir)
+        if was_new:
+            lite_index_dirty = True
+
+        for rb_n, cnt in (lite.get("brand_raw_freq") or {}).items():
+            ck_l, _ = resolve_canonical_brand(rb_n, brand_alias_map)
+            fb_l = canonical_raw_freq.setdefault(ck_l, {})
+            fb_l[rb_n] = fb_l.get(rb_n, 0) + cnt
+
+        eff_dates_in_file = lite.get("eff_dates") or ()
+        if not any(start_key <= ed <= end_key for ed in eff_dates_in_file):
+            continue
+
+        records = get_cached_backup_records(fpath)
+        for raw_rec in records:
+            if str(raw_rec.get("Status") or "").strip().upper() != "COMPLETED":
+                continue
+            tp = str(raw_rec.get("Transit Pass") or "").strip().upper()
+            if not tp.startswith("TP"):
+                continue
+            if "VERIFIED DISPATCH BALANCE" in str(raw_rec.get("Product Name") or "").upper():
+                continue
+            pkey = get_unique_permit_key(raw_rec)
+            if pkey in unique_completed_pkeys:
+                continue
+            unique_completed_pkeys.add(pkey)
+            eff_k = get_record_effective_date_key(raw_rec, default_date_key=f_date_key)
+            if start_key <= eff_k <= end_key:
+                completed_in_horizon.append(dict(raw_rec))
+
+    if lite_index_dirty:
+        _persist_lite_index(config_dir)
+
+    for rec in completed_in_horizon:
+        curr_mrp = float(rec.get("Total MRP") or 0)
+        if curr_mrp <= 0:
+            p_name = normalize_brand_key(rec.get("Product Name"))
+            sz = normalize_size(rec.get("Size"))
+            rate = sku_rates.get(f"{p_name}_{sz}") or sku_rates.get(p_name, 0.0)
+            cs = float(rec.get("Cases") or 0)
+            if rate > 0 and cs > 0:
+                rec["Total MRP"] = round(cs * rate, 2)
+                rec["MRP_Estimated"] = True
+
+    pending_in_horizon: List[Dict[str, Any]] = []
+    target_recon_date_key = end_key if end_key in by_date else (
+        max([k for k in sorted_available_dates if k <= end_key], default=latest_avail_key)
+    )
+    if target_recon_date_key in by_date:
+        pending_in_horizon = get_cached_reconciled_pending(target_recon_date_key, config_dir, by_date)
+
+    canonical_display_cache: Dict[str, str] = {}
+
+    def get_canonical_brand_info(raw_prod_name: Any) -> Tuple[str, str, bool]:
+        raw_str = str(raw_prod_name or "Unknown Brand").strip() or "Unknown Brand"
+        ck, fam_disp = resolve_canonical_brand(raw_str, brand_alias_map)
+        if fam_disp:
+            return (ck, fam_disp, True)
+        if ck not in canonical_display_cache:
+            freqs = canonical_raw_freq.get(ck)
+            if freqs:
+                best_raw = max(freqs.items(), key=lambda kv: kv[1])[0]
+                canonical_display_cache[ck] = clean_brand_display_name(best_raw)
+            else:
+                canonical_display_cache[ck] = clean_brand_display_name(raw_str)
+        return (ck, canonical_display_cache[ck], False)
+
+    all_permits_raw = []
+    for raw_item in (completed_in_horizon + pending_in_horizon):
+        item_copy = dict(raw_item)
+        item_copy["Pack Size"] = normalize_pack_size(item_copy.get("Pack Size"), item_copy.get("Size"))
+        p_ck, p_disp, _ = get_canonical_brand_info(item_copy.get("Product Name"))
+        item_copy["Canonical Brand"] = p_disp
+        item_copy["Canonical Brand Key"] = p_ck
+        all_permits_raw.append(item_copy)
+
+    return json.dumps({
+        "horizon": {
+            "mode": mode,
+            "start_date_key": start_key,
+            "end_date_key": end_key,
+        },
+        "permits": all_permits_raw,
+    }, separators=(",", ":")).encode("utf-8")
 
 LATEST_WEBHOOK_DATA = None
 
@@ -2759,6 +3469,11 @@ async def upload_results(request: Request):
         
         # Invalidate in-memory caches and reclaim memory after webhook ingestion
         _FILE_RECORDS_CACHE.clear()
+        _FILE_COMPLETED_IIDS_CACHE.clear()
+        with _FILE_LITE_INDEX_LOCK:
+            _FILE_LITE_INDEX.pop(canonical_path, None)
+            for o_date in completed_by_date.keys():
+                _FILE_LITE_INDEX.pop(os.path.join(config_dir, f"backup_permits_{o_date}_000000.json"), None)
         _RECONCILED_PENDING_CACHE.clear()
         _MOVEMENT_RESPONSE_CACHE.clear()
         gc.collect()
@@ -3233,7 +3948,7 @@ async def get_truck_endorsements_endpoint(request: Request):
 async def update_truck_status_endpoint(request: Request):
     """
     1-Tap Mobile/Desktop Status Update for Truck Endorsements:
-    Updates status in 'Liqour Stock Data', auto-stamps dates in IST, applies row color, and re-sorts.
+    Updates status in 'Liqour Stock Data', auto-stamps dates in IST, clears static fill, and re-sorts.
     """
     user = auth.get_current_user(request)
     if not user:
@@ -3252,27 +3967,254 @@ async def update_truck_status_endpoint(request: Request):
         supplier = payload.get("supplier")
         permit_number = payload.get("permit_number")
         pass_number = payload.get("pass_number")
+        truck_id = payload.get("id") or payload.get("truck_id")
+        sync_now = bool(payload.get("sync_now", False))
+        user_name = user.get("name") or user.get("username") or "Operator"
 
         if not truck_number or not new_status:
             return JSONResponse(status_code=400, content={"error": "truck_number and new_status are required"})
 
+        ss = _get_sheets_sync()
+        if sync_now:
+            res = await run_in_threadpool(
+                ss.update_truck_status,
+                sheet_name=sheet_name,
+                truck_number=truck_number,
+                endorsement_date=endorsement_date,
+                new_status=new_status,
+                date_arrived=date_arrived,
+                date_completed=date_completed,
+                incident_note=incident_note,
+                row_index=row_index,
+                supplier=supplier,
+                permit_number=permit_number,
+                pass_number=pass_number,
+                user_name=user_name
+            )
+        else:
+            res = await run_in_threadpool(
+                ss.update_truck_status_fast,
+                sheet_name=sheet_name,
+                truck_number=truck_number,
+                endorsement_date=endorsement_date,
+                new_status=new_status,
+                date_arrived=date_arrived,
+                date_completed=date_completed,
+                incident_note=incident_note,
+                row_index=row_index,
+                supplier=supplier,
+                permit_number=permit_number,
+                pass_number=pass_number,
+                user_name=user_name,
+                truck_id=truck_id
+            )
+        return JSONResponse(content={"status": "success", "data": res})
+    except ValueError as ve:
+        return JSONResponse(status_code=404, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to update truck status: {str(e)}"})
+
+@app.get("/api/trucks/sync-status")
+async def get_trucks_sync_status_endpoint(request: Request):
+    """Lightweight (~1ms) background Google Sheets write-queue status check."""
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+    return JSONResponse(content={"status": "success", "sync_status": _get_sheets_sync().get_sync_status()})
+
+@app.post("/api/trucks/create")
+async def create_truck_endorsement_endpoint(request: Request):
+    """Creates a new truck endorsement directly in Google Sheets and refreshes local cache."""
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        payload = await request.json()
+        sheet_name = payload.get("sheet_name", "Truck Endorsements")
+        truck_number = (payload.get("truck_number") or "").strip()
+        supplier = (payload.get("supplier") or "").strip()
+        if not truck_number or not supplier:
+            return JSONResponse(status_code=400, content={"error": "truck_number and supplier are required"})
+
+        user_name = user.get("name") or user.get("username") or "Operator"
         res = await run_in_threadpool(
-            _get_sheets_sync().update_truck_status,
+            _get_sheets_sync().create_truck_endorsement,
+            sheet_name=sheet_name,
+            endorsement_date=payload.get("endorsement_date") or "",
+            supplier=supplier,
+            truck_number=truck_number,
+            liquor_types=payload.get("liquor_types") or "",
+            total_quantity=payload.get("total_quantity") or 0,
+            status=payload.get("status") or "Not Arrived",
+            date_arrived=payload.get("date_arrived") or "",
+            date_completed=payload.get("date_completed") or "",
+            bifurcation=payload.get("bifurcation") or "",
+            permit_number=payload.get("permit_number") or "",
+            pass_number=payload.get("pass_number") or "",
+            notes=payload.get("notes") or payload.get("incident_note") or "",
+            bay=payload.get("bay") or "",
+            driver_phone=payload.get("driver_phone") or "",
+            user_name=user_name
+        )
+        return JSONResponse(content={"status": "success", "created_id": res["created_id"], "data": res["data"]})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to create truck endorsement: {str(e)}"})
+
+@app.post("/api/trucks/edit")
+async def edit_truck_endorsement_endpoint(request: Request):
+    """Edits any fields of an existing truck endorsement (including moving between IMFL and CS sheets)."""
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        payload = await request.json()
+        sheet_name = payload.get("sheet_name", "Truck Endorsements")
+        orig_truck_number = payload.get("orig_truck_number") or payload.get("truck_number")
+        orig_endorsement_date = payload.get("orig_endorsement_date") or payload.get("endorsement_date")
+        orig_supplier = payload.get("orig_supplier")
+        row_index = payload.get("row_index")
+        orig_truck_id = payload.get("orig_truck_id") or payload.get("id")
+        updates = payload.get("updates")
+        if updates is None:
+            # Support flat payloads too
+            updates = {
+                k: payload[k] for k in (
+                    "sheet_name", "endorsement_date", "supplier", "truck_number",
+                    "liquor_types", "total_quantity", "status", "date_arrived",
+                    "date_completed", "bifurcation", "permit_number", "pass_number",
+                    "notes", "yard_notes", "bay", "driver_phone", "is_incident", "incident_note"
+                ) if k in payload
+            }
+            if "new_sheet_name" in payload:
+                updates["sheet_name"] = payload["new_sheet_name"]
+
+        if not orig_truck_number:
+            return JSONResponse(status_code=400, content={"error": "orig_truck_number is required"})
+
+        user_name = user.get("name") or user.get("username") or "Operator"
+        res = await run_in_threadpool(
+            _get_sheets_sync().edit_truck_endorsement,
+            sheet_name=sheet_name,
+            orig_truck_number=orig_truck_number,
+            orig_endorsement_date=orig_endorsement_date or "",
+            updates=updates,
+            orig_supplier=orig_supplier,
+            row_index=row_index,
+            orig_truck_id=orig_truck_id,
+            user_name=user_name
+        )
+        return JSONResponse(content={"status": "success", "truck_id": res["truck_id"], "data": res["data"]})
+    except ValueError as ve:
+        return JSONResponse(status_code=404, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to edit truck endorsement: {str(e)}"})
+
+@app.post("/api/trucks/delete")
+async def delete_truck_endorsement_endpoint(request: Request):
+    """Deletes a verified truck endorsement row from Google Sheets and updates cache."""
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        payload = await request.json()
+        sheet_name = payload.get("sheet_name", "Truck Endorsements")
+        truck_number = payload.get("truck_number")
+        endorsement_date = payload.get("endorsement_date")
+        supplier = payload.get("supplier")
+        row_index = payload.get("row_index")
+        truck_id = payload.get("id") or payload.get("truck_id")
+
+        if not truck_number or not endorsement_date:
+            return JSONResponse(status_code=400, content={"error": "truck_number and endorsement_date are required"})
+
+        res = await run_in_threadpool(
+            _get_sheets_sync().delete_truck_endorsement,
             sheet_name=sheet_name,
             truck_number=truck_number,
             endorsement_date=endorsement_date,
-            new_status=new_status,
-            date_arrived=date_arrived,
-            date_completed=date_completed,
-            incident_note=incident_note,
-            row_index=row_index,
             supplier=supplier,
-            permit_number=permit_number,
-            pass_number=pass_number
+            row_index=row_index,
+            truck_id=truck_id
         )
-        return JSONResponse(content={"status": "success", "data": res})
+        return JSONResponse(content={"status": "success", "deleted_id": res["deleted_id"], "data": res["data"]})
+    except ValueError as ve:
+        return JSONResponse(status_code=404, content={"error": str(ve)})
     except Exception as e:
-        return JSONResponse(status_code=500, content={"error": f"Failed to update truck status: {str(e)}"})
+        return JSONResponse(status_code=500, content={"error": f"Failed to delete truck endorsement: {str(e)}"})
+
+@app.post("/api/trucks/batch-status")
+async def batch_update_truck_status_endpoint(request: Request):
+    """Updates multiple trucks in one batched Google Sheets update_cells + single sort per sheet."""
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        payload = await request.json()
+        items = payload.get("items") or []
+        new_status = payload.get("new_status")
+        bay = payload.get("bay")
+        if not items or (not new_status and bay is None):
+            return JSONResponse(status_code=400, content={"error": "items and either new_status or bay are required"})
+
+        user_name = user.get("name") or user.get("username") or "Operator"
+        res = await run_in_threadpool(
+            _get_sheets_sync().batch_update_truck_status,
+            items=items,
+            new_status=new_status,
+            bay=bay,
+            user_name=user_name
+        )
+        return JSONResponse(content={
+            "status": "success",
+            "updated_count": res["updated_count"],
+            "failed_items": res["failed_items"],
+            "data": res["data"]
+        })
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Batch truck update failed: {str(e)}"})
+
+@app.post("/api/trucks/ops-meta")
+async def save_truck_ops_meta_endpoint(request: Request):
+    """Instant local persistence (<20ms) for bay, driver phone, shortage/breakage, and non-destructive notes/incidents."""
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        payload = await request.json()
+        truck_id = payload.get("truck_id") or payload.get("id")
+        if not truck_id:
+            return JSONResponse(status_code=400, content={"error": "truck_id is required"})
+
+        user_name = user.get("name") or user.get("username") or "Operator"
+        kwargs = {
+            "truck_id": truck_id,
+            "sync_note_to_sheet": bool(payload.get("sync_note_to_sheet", False)),
+            "sheet_name": payload.get("sheet_name"),
+            "truck_number": payload.get("truck_number"),
+            "endorsement_date": payload.get("endorsement_date"),
+            "supplier": payload.get("supplier"),
+            "row_index": payload.get("row_index"),
+            "user_name": user_name
+        }
+        for key in ("bay", "driver_phone", "received_cases", "breakage_cases", "yard_notes", "is_incident", "incident_note"):
+            if key in payload:
+                kwargs[key] = payload[key]
+
+        res = await run_in_threadpool(_get_sheets_sync().save_truck_ops_meta, **kwargs)
+        return JSONResponse(content=res)
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to save yard ops metadata: {str(e)}"})
 
 @app.post("/api/webhook/upload-trucks")
 async def webhook_upload_trucks(request: Request):
@@ -3304,6 +4246,387 @@ async def webhook_upload_trucks(request: Request):
         })
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Webhook processing error: {str(e)}"})
+
+# =============================================================================
+# AUTHORITATIVE SKU COST CATALOG API (printindent Basic Bond Billing + MRP)
+# =============================================================================
+
+@app.get("/api/cost-catalog")
+async def get_cost_catalog_api(request: Request, refresh: int = 0):
+    """
+    Returns the complete SKU Cost Catalog (Basic bond billing price, Ad Valorem Levy,
+    VAT, TPF, Retail MRP per bottle & per case, price history) enriched with 30-day
+    dispatched volume and active unpriced SKU coverage diagnostics.
+    """
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    config_dir = automation_utils.get_data_dir()
+    if refresh:
+        try:
+            ds_res = await run_in_threadpool(datastore_sync.sync_from_github_datastore, config_dir, True)
+            if ds_res.get("updated_files"):
+                _COST_CATALOG_CACHE["mtime"] = -1.0
+                _FILE_RECORDS_CACHE.clear()
+                _MOVEMENT_RESPONSE_CACHE.clear()
+        except Exception as e_ds_cc:
+            print(f"⚠️ Cost catalog datastore refresh warning: {e_ds_cc}")
+    else:
+        _trigger_async_datastore_sync(config_dir)
+
+    catalog = get_cached_cost_catalog(config_dir)
+    brand_alias_map = _load_brand_aliases(config_dir)
+    sku_rates = get_cached_sku_rates(config_dir)
+
+    # Compute 30-day active SKU volume & coverage from cached backup files (read-only)
+    backup_files = sorted(
+        [f for f in glob.glob(os.path.join(config_dir, "backup_permits_*.json")) if "latest.json" not in f],
+        reverse=True
+    )[:30]
+
+    active_30d: Dict[str, Dict[str, Any]] = {}
+    for fp in backup_files:
+        recs = get_cached_backup_records(fp)
+        for r in recs:
+            if str(r.get("Status", "")).upper() != "COMPLETED":
+                continue
+            pname = str(r.get("Product Name") or "").strip()
+            if not pname or pname.upper() in ("EXTRACTION_FAILED", "UNKNOWN", "VERIFIED DISPATCH BALANCE"):
+                continue
+            size_ml = normalize_size(r.get("Size") or r.get("Pack Size") or "")
+            pack_sz = normalize_pack_size(r.get("Pack Size"), r.get("Size"))
+            bpc = automation_utils.get_bottles_per_case(r.get("Size"), pack_size=pack_sz) or 12
+            try:
+                cs = float(r.get("Cases") or 0)
+                btls = int(r.get("Bottles") or 0)
+            except (ValueError, TypeError):
+                continue
+            tot_btls = cs * bpc + btls
+            if tot_btls <= 0:
+                continue
+
+            cat = get_product_category(r)
+            ck, fam_disp = resolve_canonical_brand(pname, brand_alias_map)
+            disp_name = fam_disp or clean_brand_display_name(pname)
+            sku_k = cost_cat.make_sku_cost_key(pname, size_ml)
+            if not sku_k:
+                continue
+
+            matched_entry = cost_cat.lookup_sku_cost(
+                catalog, pname, size_val=size_ml, brand_code=r.get("Brand Code"), brand_aliases=brand_alias_map
+            )
+            agg_key = matched_entry["sku_key"] if matched_entry else sku_k
+
+            cur = active_30d.get(agg_key)
+            if cur is None:
+                cur = {
+                    "sku_key": agg_key,
+                    "product_name": disp_name,
+                    "raw_name": pname,
+                    "category": cat,
+                    "size_ml": size_ml,
+                    "pack_size": pack_sz or (f"{size_ml}/{bpc}" if size_ml else ""),
+                    "bpc": bpc,
+                    "cases_30d": 0.0,
+                    "bottles_30d": 0.0,
+                    "sample_indent": str(r.get("Indent Number") or ""),
+                    "has_cost": bool(matched_entry),
+                }
+                active_30d[agg_key] = cur
+            cur["cases_30d"] += (tot_btls / bpc) if bpc > 0 else cs
+            cur["bottles_30d"] += tot_btls
+            if not cur["sample_indent"] and r.get("Indent Number"):
+                cur["sample_indent"] = str(r.get("Indent Number"))
+
+    skus_map = catalog.get("skus") or {}
+    items = []
+    imfl_cnt = beer_cnt = cs_cnt = price_changes_cnt = 0
+    basic_vals = []
+    mrp_vals = []
+    tax_shares = []
+
+    for sk, entry in skus_map.items():
+        if not isinstance(entry, dict):
+            continue
+        cat_v = str(entry.get("category") or "IMFL").upper()
+        if cat_v == "BEER":
+            beer_cnt += 1
+        elif cat_v == "CS":
+            cs_cnt += 1
+        else:
+            imfl_cnt += 1
+
+        ph = entry.get("price_history") or []
+        if len(ph) > 1:
+            price_changes_cnt += 1
+
+        b_btl = float(entry.get("basic_per_bottle") or 0.0)
+        m_btl = float(entry.get("mrp_per_bottle") or 0.0)
+        t_btl = float(entry.get("total_tax_per_bottle") or 0.0)
+        if b_btl > 0:
+            basic_vals.append(b_btl)
+        if m_btl > 0:
+            mrp_vals.append(m_btl)
+            if t_btl > 0:
+                tax_shares.append((t_btl / m_btl) * 100.0)
+
+        vol = active_30d.get(sk) or {}
+        vol_cs = round(float(vol.get("cases_30d") or 0.0), 2)
+        vol_btls = int(round(float(vol.get("bottles_30d") or 0.0)))
+        billing_30d = round(b_btl * vol_btls, 2)
+        mrp_30d = round(m_btl * vol_btls, 2)
+
+        row = dict(entry)
+        row["volume_30d_cases"] = vol_cs
+        row["volume_30d_bottles"] = vol_btls
+        row["billing_30d_basic"] = billing_30d
+        row["mrp_30d_total"] = mrp_30d
+        row["has_price_change"] = len(ph) > 1
+        items.append(row)
+
+    items.sort(key=lambda x: (-x.get("volume_30d_cases", 0.0), str(x.get("product_name") or "").lower()))
+
+    unpriced_active = []
+    priced_active_cnt = 0
+    for ak, av in active_30d.items():
+        if av["has_cost"]:
+            priced_active_cnt += 1
+        else:
+            legacy_rate = sku_rates.get(f"{normalize_brand_key(av['raw_name'])}_{av['size_ml']}") or sku_rates.get(normalize_brand_key(av["raw_name"]), 0.0)
+            unpriced_active.append({
+                "sku_key": av["sku_key"],
+                "product_name": av["product_name"],
+                "raw_name": av["raw_name"],
+                "category": av["category"],
+                "size_ml": av["size_ml"],
+                "pack_size": av["pack_size"],
+                "bpc": av["bpc"],
+                "volume_30d_cases": round(av["cases_30d"], 2),
+                "volume_30d_bottles": int(round(av["bottles_30d"])),
+                "sample_indent": av["sample_indent"],
+                "legacy_modal_case_rate": round(float(legacy_rate or 0.0), 2),
+            })
+    unpriced_active.sort(key=lambda x: -x["volume_30d_cases"])
+
+    total_active = len(active_30d)
+    coverage_pct = round((priced_active_cnt / total_active) * 100.0, 1) if total_active > 0 else (100.0 if items else 0.0)
+
+    return JSONResponse(content={
+        "status": "success",
+        "summary": {
+            "total_skus": len(items),
+            "imfl_count": imfl_cnt,
+            "beer_count": beer_cnt,
+            "cs_count": cs_cnt,
+            "avg_basic_per_bottle": round(sum(basic_vals) / len(basic_vals), 2) if basic_vals else 0.0,
+            "avg_mrp_per_bottle": round(sum(mrp_vals) / len(mrp_vals), 2) if mrp_vals else 0.0,
+            "avg_tax_share_pct": round(sum(tax_shares) / len(tax_shares), 1) if tax_shares else 0.0,
+            "price_changes_count": price_changes_cnt,
+            "active_skus_30d": total_active,
+            "priced_active_skus_30d": priced_active_cnt,
+            "unpriced_active_count": len(unpriced_active),
+            "coverage_pct": coverage_pct,
+            "last_updated": catalog.get("updated_at") or "",
+        },
+        "items": items,
+        "unpriced_active_skus": unpriced_active[:150],
+    })
+
+
+@app.post("/api/cost-catalog/item")
+async def upsert_cost_catalog_item_api(request: Request):
+    """
+    Adds or updates an SKU's authoritative Bond Billing (Basic), Excise Taxes, and Retail MRP.
+    Supports entering either per-bottle Basic OR total Basic amount + bottle count (auto-divides!).
+    """
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        body = await request.json()
+        prod_name = str(body.get("product_name") or "").strip()
+        if not prod_name:
+            return JSONResponse(status_code=400, content={"error": "product_name is required"})
+
+        size_ml = normalize_size(body.get("size_ml") or body.get("pack_size") or "")
+        category = str(body.get("category") or "").strip().upper()
+        bpc = int(body.get("bpc") or automation_utils.get_bottles_per_case(size_ml, pack_size=body.get("pack_size")) or 12)
+        if bpc <= 0:
+            bpc = 12
+        pack_size = str(body.get("pack_size") or (f"{size_ml}/{bpc}" if size_ml else "")).strip()
+
+        # Optional convenience: if user supplies total Basic + bottles count (just like printindent), auto-divide!
+        divisor_btls = float(body.get("bottles_count") or 0)
+        if divisor_btls > 0 and body.get("basic_total") is not None and body.get("basic_per_bottle") is None:
+            basic_btl = round(float(body.get("basic_total") or 0) / divisor_btls, 2)
+        else:
+            basic_btl = round(float(body.get("basic_per_bottle") or 0), 2)
+
+        if divisor_btls > 0 and body.get("ad_valorem_total") is not None and body.get("ad_valorem_per_bottle") is None:
+            av_btl = round(float(body.get("ad_valorem_total") or 0) / divisor_btls, 2)
+        else:
+            av_btl = round(float(body.get("ad_valorem_per_bottle") or 0), 2)
+
+        if divisor_btls > 0 and body.get("vat_total") is not None and body.get("vat_per_bottle") is None:
+            vat_btl = round(float(body.get("vat_total") or 0) / divisor_btls, 2)
+        else:
+            vat_btl = round(float(body.get("vat_per_bottle") or 0), 2)
+
+        if divisor_btls > 0 and body.get("tpf_total") is not None and body.get("tpf_per_bottle") is None:
+            tpf_btl = round(float(body.get("tpf_total") or 0) / divisor_btls, 2)
+        else:
+            tpf_btl = round(float(body.get("tpf_per_bottle") or 0), 2)
+
+        mrp_btl = round(float(body.get("mrp_per_bottle") or 0), 2)
+        if basic_btl <= 0 and mrp_btl <= 0:
+            return JSONResponse(status_code=400, content={"error": "Provide Basic per bottle (or Basic total + bottles) or MRP per bottle"})
+
+        config_dir = automation_utils.get_data_dir()
+        bundled_dir = os.path.join(PROJECT_ROOT, "config")
+        catalog = cost_cat.load_cost_catalog(config_dir, fallback_dir=bundled_dir)
+        brand_alias_map = _load_brand_aliases(config_dir)
+
+        line = {
+            "brand_code": str(body.get("brand_code") or "").strip(),
+            "Product Name": prod_name,
+            "Category": category,
+            "Excise Category": str(body.get("excise_category") or "").strip(),
+            "Product Type": str(body.get("product_type") or "").strip(),
+            "Size": size_ml,
+            "Pack Size": pack_size,
+            "bpc": bpc,
+            "Basic Per Bottle": basic_btl,
+            "Ad Valorem Per Bottle": av_btl,
+            "VAT Per Bottle": vat_btl,
+            "TPF Per Bottle": tpf_btl,
+            "Unit MRP": mrp_btl,
+        }
+        cost_cat.upsert_print_indent_lines(
+            catalog,
+            [line],
+            indent_number=str(body.get("indent_number") or "MANUAL"),
+            indent_date=get_now_ist().strftime("%Y-%m-%d"),
+            source="manual",
+            brand_aliases=brand_alias_map,
+        )
+        cost_cat.save_cost_catalog(config_dir, catalog)
+        _COST_CATALOG_CACHE["mtime"] = -1.0
+        _MOVEMENT_RESPONSE_CACHE.clear()
+
+        sku_key = cost_cat.make_sku_cost_key(prod_name, size_ml)
+        return JSONResponse(content={
+            "status": "success",
+            "sku_key": sku_key,
+            "item": catalog["skus"].get(sku_key),
+            "total_skus": len(catalog["skus"]),
+        })
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to save SKU cost: {str(e)}"})
+
+
+@app.post("/api/cost-catalog/upload")
+async def upload_cost_catalog_webhook(request: Request):
+    """Webhook endpoint for scraper/daemon to merge newly harvested printindent SKU costs into Fly.io."""
+    try:
+        payload = await request.json()
+        secret = (
+            payload.get("secret")
+            or request.headers.get("X-Cron-Secret")
+            or (request.headers.get("Authorization") or "").replace("Bearer ", "").strip()
+        )
+        expected_secret = (os.environ.get("WEBHOOK_SECRET") or os.environ.get("CRON_SECRET") or "").strip()
+        if not expected_secret:
+            cron_secret_file = os.path.join(automation_utils.get_data_dir(), ".cron_secret")
+            if os.path.exists(cron_secret_file):
+                try:
+                    with open(cron_secret_file, "r") as cf:
+                        expected_secret = cf.read().strip()
+                except Exception:
+                    pass
+        if not expected_secret:
+            return JSONResponse(status_code=503, content={"error": "Webhook secret not configured"})
+        if secret != expected_secret:
+            return JSONResponse(status_code=403, content={"error": "Invalid webhook secret authorization"})
+
+        incoming = payload.get("catalog")
+        if not isinstance(incoming, dict) or not isinstance(incoming.get("skus"), dict):
+            return JSONResponse(status_code=400, content={"error": "Invalid catalog payload"})
+
+        config_dir = automation_utils.get_data_dir()
+        bundled_dir = os.path.join(PROJECT_ROOT, "config")
+        base_cat = cost_cat.load_cost_catalog(config_dir, fallback_dir=bundled_dir)
+        merged_cnt = cost_cat.merge_catalogs(base_cat, incoming, brand_aliases=_load_brand_aliases(config_dir))
+        cost_cat.save_cost_catalog(config_dir, base_cat)
+        _COST_CATALOG_CACHE["mtime"] = -1.0
+        _MOVEMENT_RESPONSE_CACHE.clear()
+
+        return JSONResponse(content={
+            "status": "success",
+            "merged_count": merged_cnt,
+            "total_skus": len(base_cat.get("skus", {})),
+        })
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Cost catalog upload failed: {str(e)}"})
+
+
+@app.post("/api/cost-catalog/trigger-harvest")
+async def trigger_cost_catalog_harvest(request: Request):
+    """Triggers a GitHub Actions printindent cost harvest job (zero changes to past/current permit backups)."""
+    user = auth.get_current_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+
+    try:
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        lookback_days = max(1, min(35, int(body.get("lookback_days", 14))))
+        bond = str(body.get("bond") or "BOTH").upper()
+        if bond not in ("IMFL", "CS", "BOTH"):
+            bond = "BOTH"
+
+        gh_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+        gh_repo = (os.environ.get("GITHUB_REPO") or "Grcyberdev/permtrack").strip()
+        if not gh_token:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "GitHub Actions dispatch token is not configured on this instance. Run `python scripts/main_permits.py --cost-catalog-only --lookback-days 14` locally or via GitHub Actions."}
+            )
+
+        import requests as _req
+        dispatch_url = f"https://api.github.com/repos/{gh_repo}/dispatches"
+        headers = {
+            "Authorization": f"Bearer {gh_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        resp = await run_in_threadpool(
+            _req.post,
+            dispatch_url,
+            json={
+                "event_type": "run-scraper",
+                "client_payload": {
+                    "cost_catalog_only": "true",
+                    "lookback_days": str(lookback_days),
+                    "bond": bond,
+                    "notify_fly": "true",
+                },
+            },
+            headers=headers,
+            timeout=15,
+        )
+        if resp.status_code in (200, 201, 204):
+            return JSONResponse(content={
+                "status": "dispatched",
+                "message": f"Triggered cloud Cost Catalog harvest ({bond}, last {lookback_days}d). Zero permit backups will be modified.",
+            })
+        return JSONResponse(status_code=502, content={"error": f"GitHub dispatch failed (HTTP {resp.status_code}): {resp.text[:200]}"})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Failed to trigger cost harvest: {str(e)}"})
 
 if __name__ == "__main__":
     import uvicorn

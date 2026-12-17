@@ -8,6 +8,62 @@
   let wsReconnectDelay = 2000;
   let lastWsDataRefresh = 0;
   let isWsHistoryReplay = true;
+  let isSyncModalOpen = false;
+  let isScraperJobActive = false;
+  let authRetryTimer = null;
+
+  async function bootAuthenticatedSession(hasWarmPaint = false) {
+    clearTimeout(authRetryTimer);
+    authRetryTimer = null;
+    const authState = await checkInitialAuth();
+
+    if (authState === 'authed') {
+      await refreshCurrentHorizon();
+      AppAPI.prefetchTruckEndorsements();
+      return;
+    }
+
+    if (authState === 'unauthed') {
+      AppAPI.clearWarmSnapshot();
+      AppState.movementData = null;
+      document.querySelectorAll('.workspace-view').forEach(v => v.innerHTML = '');
+      showAuthModal(true);
+      return;
+    }
+
+    // Transient Fly.io cold-wake / momentary network blip: never kick a logged-in user to login
+    const ind = document.getElementById('sync-status-indicator');
+    if (ind) ind.innerText = 'Waking...';
+    if (!hasWarmPaint && !AppState.movementData) {
+      const ws = AppState.activeWorkspace || 'pulse';
+      const contentEl = document.getElementById(`workspace-${ws}-content`);
+      if (contentEl) {
+        contentEl.innerHTML = `
+          <div class="surface-panel" style="text-align:center;padding:3.5rem 1.5rem;color:var(--text-muted);max-width:480px;margin:2rem auto;">
+            <div class="empty-state-icon" style="margin:0 auto 0.85rem auto;color:var(--accent-amber);border-color:rgba(245,158,11,0.3);background:var(--accent-amber-glow);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+            </div>
+            <div style="font-weight:700;font-size:1.05rem;color:var(--text-primary);margin-bottom:0.45rem;">Waking Up Excise Terminal</div>
+            <div style="font-size:0.84rem;line-height:1.5;margin-bottom:1.25rem;">
+              The cloud server is starting from standby. Retrying automatically…
+            </div>
+            <button type="button" class="action-btn" onclick="window.retryInitialBoot()" style="margin:0 auto;padding:8px 18px;font-weight:700;background:var(--accent-amber);color:#090B10;border:none;cursor:pointer;">
+              <span>Retry Now</span>
+            </button>
+          </div>
+        `;
+      }
+    } else {
+      AppUtils.showToast('Server waking from standby — reconnecting automatically…', 'info');
+    }
+    authRetryTimer = setTimeout(() => {
+      bootAuthenticatedSession(Boolean(AppState.movementData));
+    }, 2500);
+  }
+
+  window.retryInitialBoot = function() {
+    bootAuthenticatedSession(Boolean(AppState.movementData));
+  };
 
   window.addEventListener('DOMContentLoaded', async () => {
     // 1. Initialize Theme
@@ -21,20 +77,47 @@
     syncWorkspaceTabs();
     syncCategoryFilterChips();
 
-    // 4. Check Auth Status (Fix 6: do NOT fetch data or start WS until auth succeeds)
-    const isAuthed = await checkInitialAuth();
-    if (isAuthed) {
-      await refreshCurrentHorizon();
-      initScraperWebSocket();
-      AppAPI.prefetchTruckEndorsements();
+    // 4. Instant-paint from sessionStorage warm snapshot (<50ms) while auth + live data verify in background
+    let hasWarmPaint = false;
+    const warm = (typeof AppAPI !== 'undefined' && AppAPI.loadWarmSnapshot)
+      ? AppAPI.loadWarmSnapshot(AppState.horizonMode, AppState.anchorDate, AppState.customStartDate, AppState.customEndDate)
+      : null;
+    if (warm && warm.data && AppState.activeWorkspace !== 'indents') {
+      AppState.movementData = warm.data;
+      if (warm.data.horizon && warm.data.horizon.available_dates) {
+        AppState.availableDates = warm.data.horizon.available_dates;
+      }
+      if (warm.user) {
+        AppState.user = warm.user;
+        updateUserBadge();
+      }
+      renderHeaderHorizonBar(warm.data.horizon);
+      updatePortalFreshnessUI(warm.data);
+      renderActiveWorkspace();
+      const ind = document.getElementById('sync-status-indicator');
+      if (ind) ind.innerText = 'Syncing...';
+      hasWarmPaint = true;
     }
+
+    // 5. Verify Auth & fetch fresh live horizon (WebSocket is opened on-demand only to keep Fly.io idle costs at zero)
+    await bootAuthenticatedSession(hasWarmPaint);
   });
 
   window.addEventListener('hashchange', () => {
+    if (!AppState.isAuthenticated) return;
     if (restoreStateFromUrlHash()) {
       syncWorkspaceTabs();
       syncCategoryFilterChips();
       window.refreshCurrentHorizon();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    } else if (AppState.isAuthenticated && (isSyncModalOpen || isScraperJobActive) && !AppState.scraperWs) {
+      initScraperWebSocket();
     }
   });
 
@@ -55,8 +138,13 @@
     if (AppState.activeWorkspace === 'products' && AppState.productSubView && AppState.productSubView !== 'brands') {
       p.set('sub', AppState.productSubView);
     }
-    if (AppState.activeWorkspace === 'trucks' && AppState.truckStatusTab && AppState.truckStatusTab !== 'ACTIVE') {
-      p.set('truckTab', AppState.truckStatusTab);
+    if (AppState.activeWorkspace === 'trucks') {
+      if (AppState.truckViewMode && AppState.truckViewMode !== 'board') {
+        p.set('truckView', AppState.truckViewMode);
+      }
+      if (AppState.truckStatusTab && AppState.truckStatusTab !== 'ACTIVE') {
+        p.set('truckTab', AppState.truckStatusTab);
+      }
     }
 
     const newHash = '#' + p.toString();
@@ -100,6 +188,10 @@
       const truckTab = p.get('truckTab');
       if (truckTab && ['ACTIVE', 'UNLOADING', 'NOT OPENED', 'NOT ARRIVED', 'INCIDENTS', 'COMPLETED', 'ALL'].includes(truckTab.toUpperCase())) {
         AppState.truckStatusTab = truckTab.toUpperCase();
+      }
+      const truckView = p.get('truckView');
+      if (truckView && ['board', 'ledger', 'stock', 'history'].includes(truckView.toLowerCase())) {
+        AppState.truckViewMode = truckView.toLowerCase();
       }
       return true;
     } catch (e) {
@@ -152,16 +244,17 @@
   async function checkInitialAuth() {
     try {
       const auth = await AppAPI.checkAuthStatus();
-      if (!auth.authenticated) {
-        showAuthModal(true);
-        return false;
-      } else {
-        updateUserBadge();
-        return true;
+      if (auth && auth.transientError) {
+        return 'transient';
       }
+      if (!auth || !auth.authenticated) {
+        return 'unauthed';
+      }
+      updateUserBadge();
+      showAuthModal(false);
+      return 'authed';
     } catch (e) {
-      showAuthModal(true);
-      return false;
+      return 'transient';
     }
   }
 
@@ -211,7 +304,6 @@
       updateUserBadge();
       AppUtils.showToast('Terminal session authorized', 'success');
       await refreshCurrentHorizon();
-      initScraperWebSocket();
       AppAPI.prefetchTruckEndorsements();
     } catch (err) {
       if (errEl) errEl.innerText = err.message || 'Login failed';
@@ -225,11 +317,10 @@
 
   // Fix 6: Clear state, DOM and logs on logout
   window.handleLogout = async function() {
-    if (AppState.scraperWs) {
-      try { AppState.scraperWs.close(); } catch (e) {}
-      AppState.scraperWs = null;
-    }
-    clearTimeout(wsReconnectTimer);
+    isSyncModalOpen = false;
+    isScraperJobActive = false;
+    closeScraperWebSocket();
+    clearTimeout(authRetryTimer);
     try {
       await AppAPI.logout();
     } catch (e) {}
@@ -239,12 +330,19 @@
     if (typeof AppAPI !== 'undefined' && AppAPI.invalidateMovementCache) {
       AppAPI.invalidateMovementCache();
     }
+    if (typeof AppAPI !== 'undefined' && AppAPI.clearWarmSnapshot) {
+      AppAPI.clearWarmSnapshot();
+    }
     document.querySelectorAll('.workspace-view').forEach(v => v.innerHTML = '');
     showAuthModal(true);
   };
 
   function showAuthModal(show) {
     const overlay = document.getElementById('auth-modal-overlay');
+    if (show && !AppState.isAuthenticated) {
+      AppState.movementData = null;
+      document.querySelectorAll('.workspace-view').forEach(v => v.innerHTML = '');
+    }
     if (overlay) {
       overlay.style.display = show ? 'flex' : 'none';
     }
@@ -396,6 +494,8 @@
       if (res && res.error) {
         throw new Error(res.error);
       }
+      isScraperJobActive = true;
+      initScraperWebSocket();
       appendScraperLog('🚀 Live portal sync triggered from top bar.\n');
       AppUtils.showToast('Portal sync started — data will refresh automatically once complete.', 'success');
     } catch (e) {
@@ -887,13 +987,17 @@
   };
 
   /**
-   * Scraper Live Sync Modal, Polling & WebSocket (Fix 7, 20, 32, 33)
+   * Scraper Live Sync Modal, Polling & On-Demand WebSocket
+   * WebSocket connects ONLY while the Sync Console modal is open or a scrape job is running,
+   * allowing Fly.io auto_stop_machines to suspend idle instances and keep hosting costs flat.
    */
   window.openSyncModal = function() {
     const modal = document.getElementById('sync-modal');
     if (modal) {
+      isSyncModalOpen = true;
       modal.classList.add('open');
       updateModalLogs();
+      initScraperWebSocket();
       pollScraperJobStatus();
       if (!scraperStatusPollTimer) {
         scraperStatusPollTimer = setInterval(pollScraperJobStatus, 3000);
@@ -902,11 +1006,15 @@
   };
 
   window.closeSyncModal = function() {
+    isSyncModalOpen = false;
     const modal = document.getElementById('sync-modal');
     if (modal) modal.classList.remove('open');
     if (scraperStatusPollTimer) {
       clearInterval(scraperStatusPollTimer);
       scraperStatusPollTimer = null;
+    }
+    if (!isScraperJobActive) {
+      closeScraperWebSocket();
     }
   };
 
@@ -927,6 +1035,7 @@
 
     const isRunning = Boolean(st.is_running || st.status === 'running');
     const isFailed = st.status === 'failed' || st.success === false;
+    isScraperJobActive = isRunning;
 
     if (dot) {
       dot.className = `sync-dot ${isRunning ? 'live' : (isFailed ? 'error' : 'idle')}`;
@@ -947,12 +1056,16 @@
     if (cancelBtn) {
       cancelBtn.style.display = isRunning ? 'inline-flex' : 'none';
     }
+    if (!isRunning && !isSyncModalOpen) {
+      closeScraperWebSocket();
+    }
   }
 
   window.cancelSyncJob = async function() {
     if (!confirm('Cancel the active scraper job?')) return;
     try {
       await AppAPI.cancelScraper();
+      isScraperJobActive = false;
       AppUtils.showToast('Scraper job cancelled', 'info');
       pollScraperJobStatus();
     } catch (e) {
@@ -964,6 +1077,8 @@
     try {
       AppUtils.showToast('Triggering background scraper sync...', 'info');
       await AppAPI.triggerScraper();
+      isScraperJobActive = true;
+      initScraperWebSocket();
       appendScraperLog('🚀 Scraper job triggered from executive console.\n');
       pollScraperJobStatus();
     } catch (e) {
@@ -990,6 +1105,8 @@
     try {
       AppUtils.showToast(`Dispatching scraper backfill for ${dateFormatted}...`, 'info');
       await AppAPI.triggerScraper(dateFormatted, 'BOTH', 7);
+      isScraperJobActive = true;
+      initScraperWebSocket();
       appendScraperLog(`🚀 Cloud backfill dispatched for ${dateFormatted}.\n`);
       pollScraperJobStatus();
     } catch (e) {
@@ -1023,18 +1140,35 @@
     updateModalLogs();
   }
 
-  // Fix 20 & 33: WebSocket auth-first, exponential backoff (max 60s), stop on 1008, debounce refresh
+  function closeScraperWebSocket() {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+    if (AppState.scraperWs) {
+      const ws = AppState.scraperWs;
+      AppState.scraperWs = null;
+      try {
+        ws.onclose = null;
+        ws.close(1000, 'Idle');
+      } catch (e) {}
+    }
+  }
+
+  // On-demand WebSocket: only stays open when Sync Console is open or a sync job is actively running
   function initScraperWebSocket() {
-    if (!AppState.isAuthenticated) return;
+    if (!AppState.isAuthenticated || document.hidden) return;
+    if (!isSyncModalOpen && !isScraperJobActive) return;
+    if (AppState.scraperWs && (AppState.scraperWs.readyState === WebSocket.OPEN || AppState.scraperWs.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
 
     try {
       const loc = window.location;
       const wsProto = loc.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${wsProto}//${loc.host}/ws/run`;
       const ws = new WebSocket(wsUrl);
+      AppState.scraperWs = ws;
 
       ws.onopen = () => {
-        AppState.scraperWs = ws;
         wsReconnectDelay = 2000;
         isWsHistoryReplay = true;
       };
@@ -1052,11 +1186,17 @@
         // Trigger refresh only on exact server completion markers, debounced to >= 10s
         const isCompletion = text.includes('SUCCESS: Permit scraping') || text.includes('Webhook received & saved');
         if (isCompletion) {
+          isScraperJobActive = false;
           const now = Date.now();
           if (now - lastWsDataRefresh > 10000) {
             lastWsDataRefresh = now;
             AppUtils.showToast('Live portal sync completed — refreshing terminal...', 'info');
             window.refreshCurrentHorizon(false, true);
+          }
+          if (!isSyncModalOpen) {
+            setTimeout(() => {
+              if (!isSyncModalOpen && !isScraperJobActive) closeScraperWebSocket();
+            }, 3000);
           }
         }
       };
@@ -1064,9 +1204,11 @@
       ws.onerror = () => {};
 
       ws.onclose = (event) => {
-        AppState.scraperWs = null;
-        // Stop retrying if unauthorized (1008) or logged out
-        if (event.code === 1008 || !AppState.isAuthenticated) {
+        if (AppState.scraperWs === ws) {
+          AppState.scraperWs = null;
+        }
+        // Only reconnect if authenticated, tab is visible, and modal/job still needs live stream
+        if (event.code === 1008 || !AppState.isAuthenticated || document.hidden || (!isSyncModalOpen && !isScraperJobActive)) {
           return;
         }
         clearTimeout(wsReconnectTimer);
@@ -1126,7 +1268,11 @@
     AppState.activeWorkspace = ws;
     syncWorkspaceTabs();
     if (prevWs !== ws) {
-      window.scrollTo({ top: 0, behavior: 'instant' });
+      try {
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      } catch (_) {
+        window.scrollTo(0, 0);
+      }
     }
 
     if (ws === 'godown' && AppState.horizonMode === 'day') {
@@ -1189,8 +1335,18 @@
   /**
    * Inspector Drawers (Permit, Party, Brand)
    */
-  window.inspectPermit = function(permitKey) {
-    const data = AppState.movementData;
+  window.inspectPermit = async function(permitKey) {
+    let data = AppState.movementData;
+    if (!data) return;
+    if (data.permits_omitted && typeof AppAPI !== 'undefined' && AppAPI.ensurePermitsLoaded) {
+      try {
+        await AppAPI.ensurePermitsLoaded();
+        data = AppState.movementData;
+      } catch (e) {
+        AppUtils.showToast('Could not load permit details', 'danger');
+        return;
+      }
+    }
     if (!data || !data.permits) return;
     const allGroups = WorkspaceIndents.groupPermits(data.permits);
     const g = allGroups.find(item => item.key === permitKey || item.permitNumber === permitKey);
@@ -1372,9 +1528,9 @@
         <div class="drawer-section-title">Top Purchased Brands</div>
         <div class="leaderboard-list">
           ${(p.brands_bought || []).map(b => `
-            <div class="leaderboard-item" style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);">
-              <span class="lb-name" style="font-weight:600;">${AppUtils.escapeHtml(b.name)}</span>
-              <span class="lb-cases" style="color:var(--accent-amber);">${AppUtils.formatNumber(b.cases)} cs</span>
+            <div class="leaderboard-item brand-drawer-buyer-row" data-action="inspect-brand-from-drawer" data-brand="${AppUtils.escapeHtml(b.name)}" style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;padding:7px 6px;border-bottom:1px solid var(--border-hairline);cursor:pointer;border-radius:6px;">
+              <span class="lb-name" style="font-weight:600;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;">${AppUtils.escapeHtml(b.name)}</span>
+              <span class="lb-cases num-tabular" style="color:var(--accent-amber);white-space:nowrap;flex-shrink:0;">${AppUtils.formatNumber(b.cases)} cs</span>
             </div>
           `).join('')}
         </div>
@@ -1469,6 +1625,12 @@
                     </div>
                     <span class="brand-pack-mrp num-tabular">${mrp > 0 ? AppUtils.formatCurrencyINR(mrp) : '—'}</span>
                   </div>
+                  ${info.has_cost ? `
+                    <div class="brand-pack-cost-line num-tabular">
+                      <span>Basic <strong>₹${AppUtils.formatNumber(info.basic_per_bottle, 2)}</strong>/btl <span style="opacity:0.75;">(₹${AppUtils.formatNumber(info.basic_per_case, 0)}/cs)</span></span>
+                      ${info.mrp_per_bottle > 0 ? `<span>MRP <strong>₹${AppUtils.formatNumber(info.mrp_per_bottle, 0)}</strong>/btl</span>` : ''}
+                    </div>
+                  ` : ''}
                 </div>
               `;
             }).join('')}
@@ -1478,7 +1640,52 @@
     `;
 
     titleEl.innerText = b.name;
-    subEl.innerText = `Category: ${b.category} • Share: ${b.share_pct}% of bond volume`;
+    const variantsList = Array.isArray(b.variant_breakdown) ? b.variant_breakdown : [];
+    const hasMultiVariants = variantsList.length > 1;
+    subEl.innerText = `Category: ${b.category} • Share: ${b.share_pct}% of bond volume${hasMultiVariants ? ` • ${variantsList.length} excise variants` : ''}`;
+
+    const variantsBifurcationHTML = hasMultiVariants ? `
+      <div class="drawer-section">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.55rem;gap:0.5rem;">
+          <div class="drawer-section-title" style="margin:0;">Excise Portal Variants (${variantsList.length})</div>
+          <span class="brand-variant-tag">${b.is_family ? 'Brand Family' : 'Portal Spellings'}</span>
+        </div>
+        <div class="brand-variant-list">
+          ${variantsList.map(v => {
+            const vDisp = Number(v.dispatched_cases || 0);
+            const vPend = Number(v.pending_cases || 0);
+            const vMrp = Number(v.mrp || 0);
+            const vShare = Number(v.share_pct || 0);
+            const vBarW = vDisp > 0 ? Math.max(4, Math.round(vShare)) : 0;
+            const vPacks = Array.isArray(v.packs) ? v.packs : [];
+            return `
+              <div class="brand-variant-row">
+                <div class="brand-variant-top">
+                  <div class="brand-variant-name" title="${AppUtils.escapeHtml(v.name)}">${AppUtils.escapeHtml(v.name)}</div>
+                  <div class="brand-pack-bif-right num-tabular">
+                    <span class="brand-pack-cases">${AppUtils.formatNumber(vDisp)} <span class="unit">cs</span></span>
+                    ${vPend > 0 ? `<span class="brand-pack-pending">+${AppUtils.formatNumber(vPend)} pend</span>` : ''}
+                  </div>
+                </div>
+                <div class="brand-variant-meta">
+                  <div class="brand-variant-packs">
+                    ${vPacks.map(pk => `<span class="pack-pill pack-pill-xs">${AppUtils.escapeHtml(pk)}</span>`).join('')}
+                    ${vDisp > 0 ? `<span class="brand-pack-share num-tabular">${vShare.toFixed(1)}%</span>` : ''}
+                  </div>
+                  <span class="brand-pack-mrp num-tabular">${vMrp > 0 ? AppUtils.formatCurrencyINR(vMrp) : '—'}</span>
+                </div>
+                ${vDisp > 0 ? `
+                  <div class="brand-pack-bar-track" style="margin-top:0.35rem;height:4px;">
+                    <div class="brand-pack-bar-fill brand-variant-bar-fill" style="width:${vBarW}%;"></div>
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+      <div class="drawer-divider"></div>
+    ` : '';
 
     const velLabel = isSingleDay
       ? (winDays > 1 ? `${winDays}-Day Moving Avg` : 'Daily Velocity')
@@ -1520,6 +1727,13 @@
             <span class="kv-val" style="color:var(--accent-amber);">${AppUtils.formatCurrencyINR(b.total_mrp)}</span>
             ${avgRatePerCase > 0 ? `<span class="kv-sub">Avg ₹${AppUtils.formatNumber(avgRatePerCase, 0)}/cs</span>` : ''}
           </div>
+          ${b.has_cost ? `
+            <div class="kv-item">
+              <span class="kv-key">Bond Billing (Basic)</span>
+              <span class="kv-val" style="color:var(--status-success);">${AppUtils.formatCurrencyINR(b.bond_basic_total)}</span>
+              ${b.avg_basic_per_bottle > 0 ? `<span class="kv-sub">₹${AppUtils.formatNumber(b.avg_basic_per_bottle, 2)}/btl · MRP ₹${AppUtils.formatNumber(b.avg_mrp_per_bottle, 0)}/btl</span>` : ''}
+            </div>
+          ` : ''}
           <div class="kv-item">
             <span class="kv-key">${velLabel}</span>
             <span class="kv-val" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1538,6 +1752,8 @@
       ${packBifurcationHTML}
 
       <div class="drawer-divider"></div>
+
+      ${variantsBifurcationHTML}
 
       ${trendChartHTML}
 
@@ -1565,6 +1781,10 @@
   window.openDrawer = function(open) {
     const backdrop = document.getElementById('drawer-backdrop');
     const drawer = document.getElementById('slide-drawer');
+    const navControls = document.getElementById('drawer-nav-controls');
+    if (navControls) {
+      navControls.style.display = (open && AppState.drawerType === 'truck') ? 'inline-flex' : 'none';
+    }
     if (backdrop && drawer) {
       backdrop.classList.toggle('open', open);
       drawer.classList.toggle('open', open);
@@ -1733,6 +1953,9 @@
         } else if (action === 'inspect-party-from-drawer') {
           const pName = target.dataset.party;
           if (pName) window.inspectParty(pName);
+        } else if (action === 'inspect-brand-from-drawer') {
+          const bName = target.dataset.brand;
+          if (bName) window.inspectBrand(bName);
         } else if (action === 'copy-brand-summary') {
           const b = AppState.drawerItem;
           if (b && AppState.drawerType === 'brand') {
@@ -1759,6 +1982,13 @@
                 text += `  • ${sz}: *${AppUtils.formatNumber(info.cases)} cs*${pendPart} — ${AppUtils.formatCurrencyINR(info.mrp, true)}\n`;
               });
             }
+            if (Array.isArray(b.variant_breakdown) && b.variant_breakdown.length > 1) {
+              text += `\n*Excise Portal Variants (${b.variant_breakdown.length}):*\n`;
+              b.variant_breakdown.forEach(v => {
+                const vPend = v.pending_cases > 0 ? ` (+${AppUtils.formatNumber(v.pending_cases)} pend)` : '';
+                text += `  • ${v.name}: *${AppUtils.formatNumber(v.dispatched_cases)} cs*${vPend}\n`;
+              });
+            }
             if (b.top_buyers && b.top_buyers.length > 0) {
               text += `\n*Top Retailers:*\n`;
               b.top_buyers.slice(0, 5).forEach((byr, idx) => {
@@ -1769,55 +1999,31 @@
             text += `_Generated via PermTrack Enterprise Terminal_`;
             AppUtils.copyToClipboard(text, 'Brand brief copied to clipboard');
           }
-        } else if (action === 'copy-truck-plate') {
-          AppUtils.copyToClipboard(target.dataset.val, 'Copied Truck Plate');
-        } else if (action === 'copy-truck-doc') {
-          AppUtils.copyToClipboard(target.dataset.val, `Copied ${target.dataset.label || 'Number'}`);
-        } else if (action === 'copy-truck-details') {
-          if (typeof WorkspaceTrucks !== 'undefined') {
-            WorkspaceTrucks.copyTruckDetails(target.dataset.truckId);
+        } else if (action.startsWith('truck-') || action === 'copy-truck-plate' || action === 'copy-truck-doc' || action === 'copy-truck-details') {
+          if (typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks.handleDrawerAction) {
+            WorkspaceTrucks.handleDrawerAction(action, target, e);
           }
-        } else if (action === 'truck-drawer-incident') {
-          if (typeof WorkspaceTrucks !== 'undefined') {
-            WorkspaceTrucks.promptIncidentFromDrawer(target.dataset.truckId);
-          }
-        } else if (action === 'truck-drawer-status') {
-          if (typeof WorkspaceTrucks !== 'undefined') {
-            WorkspaceTrucks.applyStatusUpdateFromDrawer(target.dataset.truckId, target.dataset.status);
-          }
-        } else if (action === 'truck-toggle-doc-edit') {
-          if (typeof WorkspaceTrucks !== 'undefined') {
-            WorkspaceTrucks.toggleDocEditInDrawer(target.dataset.truckId);
-          }
-        } else if (action === 'truck-save-docs') {
-          if (typeof WorkspaceTrucks !== 'undefined') {
-            WorkspaceTrucks.saveDocsFromDrawer(target.dataset.truckId);
-          }
-        } else if (action === 'truck-tools-supplier') {
-          if (typeof WorkspaceTrucks !== 'undefined') {
-            AppState.truckSupplierFilter = target.dataset.supplier || '';
-            WorkspaceTrucks._displayLimit = 50;
-            window.openDrawer(false);
-            WorkspaceTrucks.render();
-          }
-        } else if (action === 'truck-tools-sort') {
-          if (typeof WorkspaceTrucks !== 'undefined') {
-            const [col, dir] = String(target.dataset.sort || 'priority:asc').split(':');
-            WorkspaceTrucks._sortCol = col || 'priority';
-            WorkspaceTrucks._sortDir = dir || 'asc';
-            window.openDrawer(false);
-            WorkspaceTrucks.render();
-          }
-        } else if (action === 'truck-tools-bulletin') {
-          window.openDrawer(false);
-          if (typeof WorkspaceTrucks !== 'undefined') WorkspaceTrucks.copyFleetSummary();
-        } else if (action === 'truck-tools-csv') {
-          window.openDrawer(false);
-          if (typeof WorkspaceTrucks !== 'undefined') WorkspaceTrucks.exportFleetCSV();
-        } else if (action === 'truck-tools-sync') {
-          window.openDrawer(false);
-          if (typeof WorkspaceTrucks !== 'undefined') WorkspaceTrucks.refreshFleet();
         }
+      });
+
+      // Delegated change listener for inline controls inside Truck Cockpit Drawer
+      drawerEl.addEventListener('change', (e) => {
+        if (AppState.drawerType === 'truck' && typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks.handleDrawerChange) {
+          WorkspaceTrucks.handleDrawerChange(e.target, e);
+        }
+      });
+    }
+
+    // Safari fallback for <dialog closedby="any"> light-dismiss
+    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      document.querySelectorAll('dialog[closedby="any"]').forEach((dialog) => {
+        let pressedOutside = false;
+        dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialog); });
+        dialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
       });
     }
 
@@ -1838,6 +2044,31 @@
       // 2. Ignore single-key shortcuts if meta, ctrl, or alt is pressed
       if (e.metaKey || e.ctrlKey || e.altKey) {
         return;
+      }
+
+      // Trucks workspace specific shortcuts
+      if (AppState.activeWorkspace === 'trucks' && typeof WorkspaceTrucks !== 'undefined') {
+        const drawerOpen = document.getElementById('slide-drawer')?.classList.contains('open');
+        if (drawerOpen && AppState.drawerType === 'truck') {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            WorkspaceTrucks.stepDrawerTruck(-1);
+            return;
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            WorkspaceTrucks.stepDrawerTruck(1);
+            return;
+          }
+        }
+        if (e.key.toLowerCase() === 'n') {
+          e.preventDefault();
+          WorkspaceTrucks.openAddTruckModal();
+          return;
+        } else if (e.key.toLowerCase() === 'b') {
+          e.preventDefault();
+          WorkspaceTrucks.toggleBoardLedger();
+          return;
+        }
       }
 
       if (e.key === '/') {
@@ -1872,8 +2103,9 @@
         if (typeof WorkspaceGodown !== 'undefined' && WorkspaceGodown.closeNoteModal) {
           WorkspaceGodown.closeNoteModal();
         }
-        if (typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks.closeIncidentModal) {
-          WorkspaceTrucks.closeIncidentModal();
+        if (typeof WorkspaceTrucks !== 'undefined') {
+          if (WorkspaceTrucks.closeAddTruckModal) WorkspaceTrucks.closeAddTruckModal();
+          if (WorkspaceTrucks.closeDeleteConfirmModal) WorkspaceTrucks.closeDeleteConfirmModal();
         }
       }
     });

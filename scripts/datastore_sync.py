@@ -84,6 +84,22 @@ def build_manifest(data_dir: str, keep_days: int = 35, prune_older: bool = False
         except Exception as e:
             print(f"⚠️ Manifest skip {base}: {e}")
 
+    # Also index authoritative SKU Cost Catalog if present (never pruned by date)
+    cost_cat_fp = os.path.join(data_dir, "sku_cost_catalog.json")
+    if os.path.exists(cost_cat_fp):
+        try:
+            st = os.stat(cost_cat_fp)
+            if st.st_size > 0:
+                files_meta["sku_cost_catalog.json"] = {
+                    "sha256": _sha256_file(cost_cat_fp),
+                    "size": st.st_size,
+                    "mtime": round(st.st_mtime, 3),
+                }
+                if st.st_mtime > max_mtime:
+                    max_mtime = st.st_mtime
+        except Exception as e:
+            print(f"⚠️ Manifest skip sku_cost_catalog.json: {e}")
+
     now_ts = time.time()
     effective_ts = max_mtime if max_mtime > 0 else now_ts
     dt_ist = datetime.fromtimestamp(effective_ts, tz=IST)
@@ -219,8 +235,10 @@ def sync_from_github_datastore(
         updated_files: List[str] = []
 
         for fname, fmeta in remote_files.items():
-            # Strictly restrict to safe permit backup filenames
-            if not (fname.startswith("backup_permits_") and fname.endswith(".json") and "/" not in fname and "\\" not in fname):
+            # Strictly restrict to safe permit backup filenames and sku_cost_catalog.json
+            is_backup = fname.startswith("backup_permits_") and fname.endswith(".json")
+            is_cost_cat = (fname == "sku_cost_catalog.json")
+            if not ((is_backup or is_cost_cat) and "/" not in fname and "\\" not in fname):
                 continue
             remote_sha = str(fmeta.get("sha256") or "")
             remote_mtime = float(fmeta.get("mtime") or 0.0)

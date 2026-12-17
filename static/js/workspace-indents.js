@@ -143,7 +143,10 @@ const WorkspaceIndents = {
         (g.transitPass || '').toLowerCase().includes(q) ||
         (g.indentNumber || '').toLowerCase().includes(q) ||
         (g.vehicleNumber || '').toLowerCase().includes(q) ||
-        (g.lines && g.lines.some(l => (l['Product Name'] || l.ProductName || '').toLowerCase().includes(q)))
+        (g.lines && g.lines.some(l =>
+          (l['Product Name'] || l.ProductName || '').toLowerCase().includes(q) ||
+          (l['Canonical Brand'] || '').toLowerCase().includes(q)
+        ))
       );
     }
 
@@ -217,6 +220,36 @@ const WorkspaceIndents = {
       return;
     }
 
+    const statusTab = AppState.indentStatusTab || 'ALL';
+    if (data.permits_omitted && statusTab !== 'PICKLIST') {
+      container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+        ? AppComponents.renderSkeleton('table')
+        : `<div style="text-align:center;padding:5rem;color:var(--text-muted);">Loading Indent Register...</div>`;
+      if (typeof AppAPI !== 'undefined' && AppAPI.ensurePermitsLoaded) {
+        const expectedStart = data.horizon && data.horizon.start_date_key;
+        const expectedEnd = data.horizon && data.horizon.end_date_key;
+        AppAPI.ensurePermitsLoaded().then(() => {
+          const cur = AppState.movementData;
+          if (AppState.activeWorkspace === 'indents' && cur && cur.horizon &&
+              cur.horizon.start_date_key === expectedStart && cur.horizon.end_date_key === expectedEnd) {
+            this.render();
+          }
+        }).catch((err) => {
+          if (err && err.name === 'AbortError') return;
+          if (AppState.activeWorkspace === 'indents') {
+            container.innerHTML = `
+              <div class="surface-panel" style="text-align:center;padding:3rem 1.5rem;color:var(--text-muted);max-width:440px;margin:2rem auto;">
+                <div style="font-weight:700;color:var(--text-primary);margin-bottom:0.4rem;">Could not load Indent Register</div>
+                <div style="font-size:0.82rem;margin-bottom:1rem;">${AppUtils.escapeHtml((err && err.message) || 'Connection interrupted')}</div>
+                <button type="button" class="action-btn" onclick="WorkspaceIndents.render()" style="margin:0 auto;background:var(--accent-amber);color:#090B10;font-weight:700;border:none;">Retry</button>
+              </div>
+            `;
+          }
+        });
+      }
+      return;
+    }
+
     const catFilter = AppState.categoryFilter || 'ALL';
     let baseGroups = this.groupPermits(data.permits || []);
     if (catFilter !== 'ALL') {
@@ -226,7 +259,6 @@ const WorkspaceIndents = {
     const pendingGroups = allGroups.filter(g => g.status === 'PENDING');
     const dispatchedGroups = allGroups.filter(g => g.status === 'COMPLETED');
     const fulfilledGroups = allGroups.filter(g => g.fulfilledFromCarryOver);
-    const statusTab = AppState.indentStatusTab || 'ALL';
 
     let pickList = data.pending_pick_list || [];
     if (catFilter !== 'ALL') {
