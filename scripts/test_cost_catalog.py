@@ -104,6 +104,32 @@ def test_parse_mixed_cases_and_modified_quantity_precedence():
     assert row["verified_math"] is True
 
 
+def test_parse_cs_single_total_mrp_column():
+    """CS printindent exposes a single MRP column holding line total MRP (e.g. 84,000 for 1,400 btls @ Rs 60)."""
+    cs_headers = [
+        "S. No", "Brand Code", "Product Description", "Category", "Product Type",
+        "Size Code", "Pack Quantity / Size In ml", "Pack Type",
+        "Indented Quantity Cases", "Indented Quantity Bottles",
+        "Modified Quantity Cases", "Modified Quantity Bottles",
+        "Basic (Rs)", "Ad valorem Levy (Rs)", "VAT Amount(Rs)",
+        "TPF Amount(Rs)", "MRP(Rs)"
+    ]
+    rows = [
+        cs_headers,
+        ["1", "0958", "MASTI", "Country Spirit", "Domestic", "600", "20 / 600 ml", "G", "70", "0", "70", "0", "36680.00", "20000.00", "12466.00", "1400.00", "84000.00"],
+        ["2", "0960", "MASTI NO. 1", "Country Spirit", "Domestic", "300", "40 / 300 ml", "G", "2", "0", "2", "0", "1222.40", "680.00", "402.40", "80.00", "2800.00"],
+    ]
+    parsed = cc.parse_print_indent_table_rows(rows, bond_type="CS")
+    assert len(parsed) == 2
+    assert parsed[0]["Category"] == "CS"
+    assert parsed[0]["Basic Per Bottle"] == 26.20
+    assert parsed[0]["Unit MRP"] == 60.00
+    assert parsed[0]["True Total MRP"] == 84000.00
+    assert parsed[1]["Basic Per Bottle"] == 15.28
+    assert parsed[1]["Unit MRP"] == 35.00
+    assert parsed[1]["True Total MRP"] == 2800.00
+
+
 def test_catalog_persistence_price_history_and_read_time_enrichment():
     with tempfile.TemporaryDirectory() as tmp_dir:
         cat = cc._empty_catalog()

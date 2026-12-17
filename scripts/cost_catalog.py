@@ -334,7 +334,14 @@ def parse_print_indent_table_rows(
         if mrp_unit <= 0 and mrp_total > 0:
             mrp_unit = round(mrp_total / total_bottles, 2)
         if mrp_total <= 0 and mrp_unit > 0:
-            mrp_total = round(mrp_unit * total_bottles, 2)
+            # Country Spirit (CS) printindent tables expose a single MRP column holding LINE TOTAL MRP
+            # (e.g. 84,000 for 1,400 bottles @ Rs 60/btl). Detect via landed cost sanity ratio!
+            est_landed_btl = (basic_total + ad_valorem_total + vat_total + tpf_total) / total_bottles
+            if total_bottles > 1 and est_landed_btl > 0 and mrp_unit > (est_landed_btl * 4.5):
+                mrp_total = mrp_unit
+                mrp_unit = round(mrp_total / total_bottles, 2)
+            else:
+                mrp_total = round(mrp_unit * total_bottles, 2)
 
         basic_per_btl = round(basic_total / total_bottles, 2) if basic_total > 0 else 0.0
         basic_per_case = round(basic_per_btl * bpc, 2) if basic_per_btl > 0 else 0.0
