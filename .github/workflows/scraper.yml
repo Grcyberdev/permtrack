@@ -118,14 +118,7 @@ jobs:
           if git fetch --depth=1 origin data-store:refs/remotes/origin/data-store 2>/dev/null; then
             git archive origin/data-store | tar -x -C /tmp/ds_latest 2>/dev/null || true
             if [ -f /tmp/ds_latest/sku_cost_catalog.json ] && [ -f config/sku_cost_catalog.json ]; then
-              python3 -c "
-import sys; sys.path.insert(0, 'scripts'); import cost_catalog as cc
-remote_cat = cc.load_cost_catalog('/tmp/ds_latest')
-local_cat = cc.load_cost_catalog('config')
-cc.merge_catalogs(remote_cat, local_cat)
-cc.save_cost_catalog('config', remote_cat)
-print('☁️ Merged cost catalog safely before publish:', len(remote_cat.get('skus', {})), 'SKUs')
-"
+              python3 -c "import sys; sys.path.insert(0, 'scripts'); import cost_catalog as cc; r=cc.load_cost_catalog('/tmp/ds_latest'); l=cc.load_cost_catalog('config'); cc.merge_catalogs(r, l); cc.save_cost_catalog('config', r); print('Merged cost catalog:', len(r.get('skus', {})), 'SKUs')"
             fi
           fi
           cp -f config/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
