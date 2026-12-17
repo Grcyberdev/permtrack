@@ -540,15 +540,24 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
                 break
             purge_all_modals(driver)
         except Exception as e_open:
-            print(f"   ⚠️ [printindent] Retry {attempt+1} opening Col 1 modal for {indent_num}: {e_open}")
+            if "too many requests" in str(e_open).lower() or "unexpected alert" in str(e_open).lower():
+                print(f"   ⏳ [printindent] Rate-limit alert on {indent_num}; pausing 65s...")
+                try:
+                    driver.switch_to.alert.accept()
+                except Exception:
+                    pass
+                time.sleep(65)
+            else:
+                print(f"   ⚠️ [printindent] Retry {attempt+1} opening Col 1 modal for {indent_num}: {e_open}")
             purge_all_modals(driver)
 
     if not modal_container:
         print(f"   ⚠️ [printindent] Could not locate Col 1 Indent modal for {indent_num}")
         return [], False
 
-    # Walk UP to the outermost visible modal/dialog wrapper so modal header buttons are ALWAYS in scope,
-    # then locate the blue Print icon button (`<a href="#">` / `<button>` with print icon) via a single JS scan.
+    # Walk UP from `modal_container` (e.g. `div.popup-body`) to the highest overlay root
+    # that does NOT contain the main page table (`#my-table-sorter`), so sibling header buttons
+    # (blue Print icon, PDF icon, Close X) are ALWAYS in scope regardless of wrapper class names.
     print_btn = None
     try:
         print_btn = driver.execute_script("""
@@ -560,48 +569,47 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
                 return r.width > 0 && r.height > 0;
             };
 
-            // 1. Walk up from matched modal element to the full dialog root (stopping before body/main page)
             let root = arguments[0];
-            let cur = root;
-            while (cur && cur.parentElement && cur.parentElement !== document.body) {
-                const p = cur.parentElement;
-                const cls = String(p.className || '').toLowerCase();
-                const id = String(p.id || '').toLowerCase();
-                const role = String(p.getAttribute('role') || '').toLowerCase();
-                if (cls.includes('modal') || cls.includes('popup') || cls.includes('dialog') || id.includes('modal') || id.includes('popup') || role === 'dialog') {
-                    root = p;
+            let p = root.parentElement;
+            let steps = 0;
+            while (p && p !== document.body && p !== document.documentElement && steps < 6) {
+                if (p.querySelector('#my-table-sorter') || p.querySelector('table.dataTable')) {
+                    break;
                 }
-                cur = p;
+                root = p;
+                p = p.parentElement;
+                steps += 1;
             }
 
-            const notMainTable = (el) => !el.closest('#my-table-sorter') && !el.closest('table.dataTable') && !el.closest('table');
+            const notInTable = (el) => !el.closest('#my-table-sorter') && !el.closest('table.dataTable') && !el.closest('table');
             const notClose = (el) => {
                 const cls = String(el.className || '').toLowerCase();
                 const txt = (el.textContent || '').trim();
                 const dis = el.getAttribute('data-dismiss') || el.getAttribute('data-bs-dismiss') || '';
-                return !cls.includes('close') && !dis && txt !== '×' && txt !== 'X' && txt !== '✕';
+                const oc = String(el.getAttribute('onclick') || '').toLowerCase();
+                return !cls.includes('close') && !dis && !oc.includes('close') && txt !== '×' && txt !== 'X' && txt !== '✕';
             };
 
             const scoreBtn = (el) => {
-                if (!isVis(el) || !notMainTable(el) || !notClose(el)) return -1;
+                if (!isVis(el) || !notInTable(el) || !notClose(el)) return -1;
                 const html = (el.outerHTML || '').toLowerCase();
                 const oc = String(el.getAttribute('onclick') || '').toLowerCase();
                 const href = String(el.getAttribute('href') || '').toLowerCase();
                 const title = String(el.getAttribute('title') || el.getAttribute('data-original-title') || el.getAttribute('aria-label') || '').toLowerCase();
                 if (oc.includes('printindent') || href.includes('printindent')) return 100;
-                if (html.includes('fa-print') || html.includes('glyphicon-print') || html.includes('printer') || html.includes('icon-print')) return 90;
+                if (html.includes('fa-print') || html.includes('glyphicon-print') || html.includes('printer') || html.includes('icon-print') || html.includes('ti-printer')) return 90;
                 if (oc.includes('print') || title.includes('print') || html.includes('print')) return 80;
-                // Screenshot 3 shows blue primary <a href="#"> button next to PDF & Close in modal header
-                if (el.tagName === 'A' && (href === '#' || href.endsWith('#')) && (html.includes('btn-primary') || html.includes('btn-info') || html.includes('<i') || html.includes('<svg'))) return 60;
+                // Blue primary <a href="#"> button next to PDF & Close in modal header
+                if ((el.tagName === 'A' || el.tagName === 'BUTTON') && (href === '#' || href.endsWith('#') || !href) && (html.includes('btn-primary') || html.includes('btn-info') || html.includes('<i') || html.includes('<svg') || html.includes('<img'))) return 65;
                 if (html.includes('btn-primary') || html.includes('btn-info')) return 50;
                 return -1;
             };
 
             let best = null;
             let bestScore = -1;
-            const candidates = Array.from(root.querySelectorAll('a, button, i, span[onclick], img[onclick]'));
+            const candidates = Array.from(root.querySelectorAll('a, button, i, span[onclick], img[onclick], svg, input[type="button"]'));
             for (const c of candidates) {
-                const target = (c.tagName === 'I' && c.parentElement && (c.parentElement.tagName === 'A' || c.parentElement.tagName === 'BUTTON')) ? c.parentElement : c;
+                const target = ((c.tagName === 'I' || c.tagName === 'SVG' || c.tagName === 'IMG') && c.parentElement && (c.parentElement.tagName === 'A' || c.parentElement.tagName === 'BUTTON')) ? c.parentElement : c;
                 const sc = scoreBtn(target);
                 if (sc > bestScore) {
                     bestScore = sc;
@@ -619,16 +627,17 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
             try:
                 dbg = driver.execute_script("""
                     let root = arguments[0];
-                    let cur = root;
-                    while (cur && cur.parentElement && cur.parentElement !== document.body) {
-                        const p = cur.parentElement;
-                        const cls = String(p.className || '').toLowerCase();
-                        const id = String(p.id || '').toLowerCase();
-                        if (cls.includes('modal') || cls.includes('popup') || cls.includes('dialog') || id.includes('modal') || id.includes('popup')) root = p;
-                        cur = p;
+                    let p = root.parentElement;
+                    let steps = 0;
+                    while (p && p !== document.body && p !== document.documentElement && steps < 6) {
+                        if (p.querySelector('#my-table-sorter') || p.querySelector('table.dataTable')) break;
+                        root = p;
+                        p = p.parentElement;
+                        steps += 1;
                     }
-                    const btns = Array.from(root.querySelectorAll('a, button, i, svg')).filter(el => !el.closest('table')).slice(0, 12).map(el => el.outerHTML.slice(0, 160));
-                    return { rootTag: root.tagName, rootId: root.id, rootClass: root.className, btns };
+                    const clone = root.cloneNode(true);
+                    clone.querySelectorAll('table').forEach(t => t.remove());
+                    return { rootTag: root.tagName, rootId: root.id, rootClass: root.className, htmlNoTable: clone.outerHTML.slice(0, 1200) };
                 """, modal_container)
                 print(f"   ⚠️ [printindent] Print icon not found for {indent_num}. Modal debug: {dbg}")
             except Exception:
