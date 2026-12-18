@@ -15,6 +15,7 @@ Persists atomically to `sku_cost_catalog.json` (never modifying historical backu
 
 import os
 import re
+import html as _html_mod
 import json
 import tempfile
 import threading
@@ -37,14 +38,63 @@ except ImportError:
     )
 
 
+def _canonical_brand_norm(raw_name: Any) -> str:
+    """Matches app.py base_canonical_brand_key for alias & punctuation-tolerant cost lookups."""
+    s = _html_mod.unescape(str(raw_name or "")).strip().upper()
+    if not s:
+        return ""
+    s = s.replace("`", "").replace("'", "").replace("\u2019", "")
+    s = re.sub(r"\bSEAGRAMSS\b", "SEAGRAMS", s)
+    s = re.sub(r"\bWHISKEY\b", "WHISKY", s)
+    s = re.sub(r"\bBLENDED\s+SW\b", "BLENDED SCOTCH WHISKY", s)
+    return re.sub(r"[^A-Z0-9]", "", s)
+
+
 def resolve_canonical_brand(raw_name: Any, alias_map: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
-    bk = normalize_brand_key(raw_name)
+    bk = _canonical_brand_norm(raw_name) or normalize_brand_key(raw_name)
     if not bk:
         return ("", str(raw_name or "").strip())
-    if alias_map and bk in alias_map:
-        fam = str(alias_map[bk]).strip()
-        return (normalize_brand_key(fam) or bk, fam)
+    if alias_map:
+        if bk in alias_map:
+            fam = str(alias_map[bk]).strip()
+            return (_canonical_brand_norm(fam) or normalize_brand_key(fam) or bk, fam)
+        raw_bk = normalize_brand_key(raw_name)
+        if raw_bk and raw_bk in alias_map:
+            fam = str(alias_map[raw_bk]).strip()
+            return (_canonical_brand_norm(fam) or normalize_brand_key(fam) or raw_bk, fam)
     return (bk, str(raw_name or "").strip())
+
+
+def load_brand_aliases_file(data_dir: Optional[str] = None) -> Dict[str, str]:
+    """Loads curated Brand Family aliases from config/brand_aliases.json (and optional data_dir)."""
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    paths = [os.path.join(project_root, "config", "brand_aliases.json")]
+    if data_dir:
+        cand = os.path.join(data_dir, "brand_aliases.json")
+        if os.path.abspath(cand) != os.path.abspath(paths[0]):
+            paths.append(cand)
+    alias_map: Dict[str, str] = {}
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                cfg = json.load(f) or {}
+            for fam_display, members in (cfg.get("families") or {}).items():
+                fam_clean = _html_mod.unescape(str(fam_display or "")).strip().replace("`", "'")
+                fk = _canonical_brand_norm(fam_clean)
+                if fk:
+                    alias_map[fk] = fam_clean
+                for m in (members or []):
+                    mk = _canonical_brand_norm(m)
+                    if mk:
+                        alias_map[mk] = fam_clean
+                    rk = normalize_brand_key(m)
+                    if rk:
+                        alias_map[rk] = fam_clean
+        except Exception:
+            pass
+    return alias_map
 
 IST = timezone(timedelta(hours=5, minutes=30))
 COST_CATALOG_FILENAME = "sku_cost_catalog.json"
@@ -493,6 +543,91 @@ def _normalize_date_iso(date_str: Optional[str]) -> str:
     return get_now_ist().strftime("%Y-%m-%d")
 
 
+def _normalize_price_history(
+    history: List[Dict[str, Any]],
+    landed_btl: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """
+    Cleans, chronologically sorts, and deduplicates SKU price_history entries:
+      1. Filters corrupted CS line-total MRP artifacts (> 4.5x landed when landed > 0).
+      2. Drops synthetic empty-indent duplicates when a real indent_number entry exists
+         with matching (basic, mrp) within ₹0.50.
+      3. Deduplicates identical (date, basic, mrp) observations (preferring real indent_number).
+      4. Sorts chronologically by date and collapses adjacent unchanged (< ₹0.50) points.
+    """
+    cleaned: List[Dict[str, Any]] = []
+    for h in (history or []):
+        if not isinstance(h, dict):
+            continue
+        b_val = round(float(h.get("basic_per_bottle") or 0.0), 2)
+        m_val = round(float(h.get("mrp_per_bottle") or 0.0), 2)
+        if b_val <= 0 and m_val <= 0:
+            continue
+        if landed_btl > 0 and m_val > max(landed_btl * 4.5, 5000.0):
+            continue
+        d_val = _normalize_date_iso(h.get("date")) if h.get("date") else ""
+        ind_val = str(h.get("indent_number") or "").strip()
+        cleaned.append({
+            "date": d_val,
+            "basic_per_bottle": b_val,
+            "mrp_per_bottle": m_val,
+            "indent_number": ind_val,
+        })
+
+    if not cleaned:
+        return []
+
+    # Collect (basic, mrp) pairs backed by real indent numbers so synthetic blank-indent
+    # merge artifacts with the exact same price are never retained alongside them.
+    real_pairs = [
+        (h["basic_per_bottle"], h["mrp_per_bottle"])
+        for h in cleaned
+        if h["indent_number"]
+    ]
+    if real_pairs:
+        filtered: List[Dict[str, Any]] = []
+        for h in cleaned:
+            if not h["indent_number"] and any(
+                abs(h["basic_per_bottle"] - rb) < 0.50 and abs(h["mrp_per_bottle"] - rm) < 0.50
+                for rb, rm in real_pairs
+            ):
+                continue
+            filtered.append(h)
+        if filtered:
+            cleaned = filtered
+
+    # Deduplicate same-date identical prices (preferring non-empty indent_number)
+    by_date_price: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    for h in cleaned:
+        key = (h["date"], int(round(h["basic_per_bottle"] * 2)), int(round(h["mrp_per_bottle"] * 2)))
+        prev_h = by_date_price.get(key)
+        if prev_h is None or (h["indent_number"] and not prev_h["indent_number"]):
+            by_date_price[key] = h
+
+    # Sort chronologically: oldest -> newest, real indent before empty indent
+    ordered = sorted(
+        by_date_price.values(),
+        key=lambda x: (x["date"] or "9999-99-99", 0 if x["indent_number"] else 1, x["indent_number"]),
+    )
+
+    # Collapse consecutive points whose basic & MRP are both within ₹0.50
+    collapsed: List[Dict[str, Any]] = []
+    for h in ordered:
+        if not collapsed:
+            collapsed.append(h)
+            continue
+        last_h = collapsed[-1]
+        same_basic = abs(last_h["basic_per_bottle"] - h["basic_per_bottle"]) < 0.50
+        same_mrp = abs(last_h["mrp_per_bottle"] - h["mrp_per_bottle"]) < 0.50
+        if same_basic and same_mrp:
+            if h["indent_number"] and not last_h["indent_number"]:
+                collapsed[-1] = h
+            continue
+        collapsed.append(h)
+
+    return collapsed[-25:]
+
+
 def upsert_print_indent_lines(
     catalog: Dict[str, Any],
     lines: List[Dict[str, Any]],
@@ -503,7 +638,7 @@ def upsert_print_indent_lines(
 ) -> int:
     """
     Merges parsed printindent lines into `catalog` in-place.
-    Tracks price_history whenever Basic/btl or MRP/btl changes by >= ₹0.50.
+    Tracks chronologically ordered, deduplicated price_history whenever Basic/btl or MRP/btl changes by >= ₹0.50.
     Returns count of SKUs upserted.
     """
     if not lines:
@@ -511,7 +646,6 @@ def upsert_print_indent_lines(
 
     skus = catalog.setdefault("skus", {})
     bc_index = catalog.setdefault("brand_code_index", {})
-    obs_date = _normalize_date_iso(indent_date)
     count = 0
 
     for ln in lines:
@@ -532,6 +666,10 @@ def upsert_print_indent_lines(
         sku_key = ln.get("sku_key") or make_sku_cost_key(prod_name, size_ml)
         if not sku_key:
             continue
+
+        line_date = ln.get("indent_date") or ln.get("last_seen_date") or indent_date
+        obs_date = _normalize_date_iso(line_date)
+        line_indent = str(indent_number or ln.get("indent_number") or ln.get("last_indent_number") or "").strip()
 
         brand_code = str(ln.get("brand_code") or ln.get("Brand Code") or "").strip()
         excise_cat = str(ln.get("Excise Category") or ln.get("excise_category") or "").strip()
@@ -562,34 +700,14 @@ def upsert_print_indent_lines(
 
         prev = skus.get(sku_key)
         history = list((prev or {}).get("price_history") or [])
-        # Drop any legacy corrupted CS line-total MRP points (e.g. > 4.5x landed) from history
-        if landed_btl > 0:
-            history = [
-                h for h in history
-                if float(h.get("mrp_per_bottle") or 0) <= max(landed_btl * 4.5, 5000.0)
-            ]
+        history.append({
+            "date": obs_date,
+            "basic_per_bottle": basic_btl,
+            "mrp_per_bottle": mrp_btl,
+            "indent_number": line_indent,
+        })
+        history = _normalize_price_history(history, landed_btl=landed_btl)
         obs_count = int((prev or {}).get("observations_count") or 0) + 1
-
-        # Record initial or changed price point into price_history
-        if not history:
-            history.append({
-                "date": obs_date,
-                "basic_per_bottle": basic_btl,
-                "mrp_per_bottle": mrp_btl,
-                "indent_number": indent_number or str(ln.get("indent_number") or ""),
-            })
-        else:
-            last_h = history[-1]
-            basic_changed = abs(float(last_h.get("basic_per_bottle") or 0) - basic_btl) >= 0.50
-            mrp_changed = abs(float(last_h.get("mrp_per_bottle") or 0) - mrp_btl) >= 0.50
-            if basic_changed or mrp_changed:
-                history.append({
-                    "date": obs_date,
-                    "basic_per_bottle": basic_btl,
-                    "mrp_per_bottle": mrp_btl,
-                    "indent_number": indent_number or str(ln.get("indent_number") or ""),
-                })
-                history = history[-25:]
 
         # Keep newer observation if incoming is older than existing (still records history)
         prev_date = str((prev or {}).get("last_seen_date") or "")
@@ -626,7 +744,7 @@ def upsert_print_indent_lines(
                 "retail_margin_per_bottle": margin_btl,
                 "retail_margin_pct": margin_pct,
                 "last_seen_date": obs_date,
-                "last_indent_number": indent_number or str(ln.get("indent_number") or (prev or {}).get("last_indent_number", "")),
+                "last_indent_number": line_indent or (prev or {}).get("last_indent_number", ""),
                 "observations_count": obs_count,
                 "source": source,
                 "price_history": history,
@@ -645,20 +763,123 @@ def upsert_print_indent_lines(
 
 
 def merge_catalogs(base_catalog: Dict[str, Any], incoming_catalog: Dict[str, Any], brand_aliases: Optional[Dict[str, str]] = None) -> int:
-    """Safely merges an uploaded/remote cost catalog into base_catalog without dropping existing SKUs."""
+    """
+    Safely merges an uploaded/remote cost catalog into base_catalog without dropping existing SKUs,
+    preserving real last_seen_date, last_indent_number, source, and deduplicated chronological price_history.
+    """
+    base_skus = base_catalog.setdefault("skus", {})
+    bc_index = base_catalog.setdefault("brand_code_index", {})
+
+    # Sanitize existing base price_history entries first (cleans legacy blank-indent duplicates)
+    for sk, existing in list(base_skus.items()):
+        if isinstance(existing, dict) and existing.get("price_history"):
+            base_hist = list(existing["price_history"])
+            if existing.get("last_indent_number") and (float(existing.get("basic_per_bottle") or 0) > 0 or float(existing.get("mrp_per_bottle") or 0) > 0):
+                base_hist.append({
+                    "date": existing.get("last_seen_date") or "",
+                    "basic_per_bottle": float(existing.get("basic_per_bottle") or 0.0),
+                    "mrp_per_bottle": float(existing.get("mrp_per_bottle") or 0.0),
+                    "indent_number": str(existing.get("last_indent_number") or "").strip(),
+                })
+            existing["price_history"] = _normalize_price_history(
+                base_hist,
+                landed_btl=float(existing.get("landed_per_bottle") or 0.0),
+            )
+            # Recover real last_seen_date from latest real history point if current entry lacked indent_number
+            if not existing.get("last_indent_number") and existing["price_history"]:
+                real_pts = [h for h in existing["price_history"] if h.get("indent_number")]
+                if real_pts:
+                    existing["last_indent_number"] = real_pts[-1]["indent_number"]
+                    if real_pts[-1].get("date"):
+                        existing["last_seen_date"] = real_pts[-1]["date"]
+
     incoming_skus = (incoming_catalog or {}).get("skus") or {}
     if not isinstance(incoming_skus, dict):
         return 0
-    lines = []
-    for _, item in incoming_skus.items():
-        if isinstance(item, dict):
-            lines.append(item)
-    return upsert_print_indent_lines(
-        base_catalog,
-        lines,
-        source="printindent",
-        brand_aliases=brand_aliases,
-    )
+
+    merged_count = 0
+    for sk, inc in incoming_skus.items():
+        if not isinstance(inc, dict):
+            continue
+        sku_key = str(inc.get("sku_key") or sk or "").strip()
+        if not sku_key:
+            continue
+
+        inc_copy = dict(inc)
+        inc_copy["sku_key"] = sku_key
+        inc_landed = float(inc_copy.get("landed_per_bottle") or 0.0)
+
+        # Normalize incoming history and ensure current observation is represented
+        inc_hist = list(inc_copy.get("price_history") or [])
+        if float(inc_copy.get("basic_per_bottle") or 0) > 0 or float(inc_copy.get("mrp_per_bottle") or 0) > 0:
+            inc_hist.append({
+                "date": inc_copy.get("last_seen_date") or "",
+                "basic_per_bottle": float(inc_copy.get("basic_per_bottle") or 0.0),
+                "mrp_per_bottle": float(inc_copy.get("mrp_per_bottle") or 0.0),
+                "indent_number": str(inc_copy.get("last_indent_number") or "").strip(),
+            })
+
+        prev = base_skus.get(sku_key)
+        if not isinstance(prev, dict):
+            inc_copy["price_history"] = _normalize_price_history(inc_hist, landed_btl=inc_landed)
+            if brand_aliases and inc_copy.get("product_name"):
+                _, cb = resolve_canonical_brand(inc_copy["product_name"], brand_aliases)
+                if cb:
+                    inc_copy["canonical_brand"] = cb
+            base_skus[sku_key] = inc_copy
+        else:
+            prev_landed = float(prev.get("landed_per_bottle") or 0.0)
+            combined_hist = list(prev.get("price_history") or []) + inc_hist
+            norm_hist = _normalize_price_history(combined_hist, landed_btl=max(prev_landed, inc_landed))
+
+            prev_date = str(prev.get("last_seen_date") or "")
+            inc_date = str(inc_copy.get("last_seen_date") or "")
+            prev_ind = str(prev.get("last_indent_number") or "").strip()
+            inc_ind = str(inc_copy.get("last_indent_number") or "").strip()
+            prev_src = str(prev.get("source") or "")
+            inc_src = str(inc_copy.get("source") or "")
+
+            # Guard against overwriting good unit MRP with legacy corrupted CS line-total MRP
+            prev_corrupted = prev_landed > 0 and float(prev.get("mrp_per_bottle") or 0) > max(prev_landed * 4.5, 5000.0)
+            inc_corrupted = inc_landed > 0 and float(inc_copy.get("mrp_per_bottle") or 0) > max(inc_landed * 4.5, 5000.0)
+
+            take_incoming = False
+            if prev_corrupted and not inc_corrupted:
+                take_incoming = True
+            elif inc_corrupted and not prev_corrupted:
+                take_incoming = False
+            elif inc_date > prev_date:
+                take_incoming = True
+            elif inc_date == prev_date:
+                if inc_src == "manual" and prev_src != "manual":
+                    take_incoming = True
+                elif inc_ind and not prev_ind:
+                    take_incoming = True
+
+            winner = dict(inc_copy if take_incoming else prev)
+            loser = prev if take_incoming else inc_copy
+
+            for meta_k in ("brand_code", "excise_category", "product_type", "size_code", "pack_type", "last_indent_number"):
+                if not winner.get(meta_k) and loser.get(meta_k):
+                    winner[meta_k] = loser[meta_k]
+
+            winner["observations_count"] = max(
+                int(prev.get("observations_count") or 0),
+                int(inc_copy.get("observations_count") or 0),
+            )
+            winner["price_history"] = norm_hist
+            if brand_aliases and winner.get("product_name"):
+                _, cb = resolve_canonical_brand(winner["product_name"], brand_aliases)
+                if cb:
+                    winner["canonical_brand"] = cb
+            base_skus[sku_key] = winner
+
+        bc = str(base_skus[sku_key].get("brand_code") or "").strip()
+        if bc:
+            bc_index[bc] = sku_key
+        merged_count += 1
+
+    return merged_count
 
 
 def lookup_sku_cost(
@@ -709,8 +930,12 @@ def lookup_sku_cost(
         # Match any catalog entry sharing canonical_brand + size_ml
         if canonical_name and skey:
             cn_upper = canonical_name.strip().upper()
+            cn_norm = _canonical_brand_norm(canonical_name)
             for item in skus.values():
-                if item.get("size_ml") == skey and str(item.get("canonical_brand") or "").strip().upper() == cn_upper:
+                if item.get("size_ml") != skey:
+                    continue
+                item_cb = str(item.get("canonical_brand") or "").strip().upper()
+                if item_cb == cn_upper or (cn_norm and _canonical_brand_norm(item.get("product_name") or item_cb) == cn_norm):
                     return item
 
     return None

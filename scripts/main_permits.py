@@ -809,13 +809,18 @@ def attach_print_indent_costs(brand_lines, cost_lines):
     return brand_lines
 
 
-def _needs_cost_refresh(brand_lines, catalog, max_age_days=7):
+def _needs_cost_refresh(brand_lines, catalog, max_age_days=7, brand_aliases=None):
     """Returns True if any SKU in `brand_lines` is missing from `catalog` or older than `max_age_days`."""
     if not catalog or not isinstance(catalog.get("skus"), dict):
         return True
     cutoff = (datetime.now(timezone(timedelta(hours=5, minutes=30))) - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
     for line in (brand_lines or []):
-        entry = cost_cat.lookup_sku_cost(catalog, line.get("Product Name"), size_val=line.get("Size") or line.get("Pack Size") or "")
+        entry = cost_cat.lookup_sku_cost(
+            catalog,
+            line.get("Product Name"),
+            size_val=line.get("Size") or line.get("Pack Size") or "",
+            brand_aliases=brand_aliases,
+        )
         if not entry:
             return True
         if str(entry.get("last_seen_date") or "") < cutoff:
@@ -1441,7 +1446,7 @@ def close_modal(driver):
     purge_all_modals(driver)
     return True
 
-def load_completed_cache(target_date, lookback_days=7):
+def load_completed_cache(target_date, lookback_days=7, forward_days=0):
     """
     Loads verified completed records from local backup JSON files or Fly server
     so that already-scraped passes are not repeatedly re-downloaded over the proxy.
@@ -1450,7 +1455,8 @@ def load_completed_cache(target_date, lookback_days=7):
     cache = {}
     seen_indents = set()
     config_dir = automation_utils.get_data_dir()
-    for d_offset in range(lookback_days + 1):
+    offsets = list(range(-max(0, int(forward_days)), lookback_days + 1))
+    for d_offset in offsets:
         dt = target_date - timedelta(days=d_offset)
         d_str = dt.strftime("%Y%m%d")
         fpath = os.path.join(config_dir, f"backup_permits_{d_str}_000000.json")
@@ -1537,6 +1543,7 @@ def scrape_permits_from_stock_dispatch(
     """
     if harvested_indents is None:
         harvested_indents = set()
+    brand_aliases = cost_cat.load_brand_aliases_file(automation_utils.get_data_dir())
     cost_updates_this_call = 0
     harvest_attempts_this_call = 0
     if lookback_days > 0:
@@ -1685,7 +1692,7 @@ def scrape_permits_from_stock_dispatch(
                             alt_k = (permit_num or "").strip()
                             cached_items = (completed_cache or {}).get(cache_k) or (completed_cache or {}).get(alt_k)
                             # Skip if we already know every SKU in this indent is fresh in the catalog
-                            if cached_items and not _needs_cost_refresh(cached_items, cost_catalog, max_age_days=14):
+                            if cached_items and not _needs_cost_refresh(cached_items, cost_catalog, max_age_days=30, brand_aliases=brand_aliases):
                                 harvested_indents.add(indent_num)
                                 continue
                             harvest_attempts_this_call += 1
@@ -1709,7 +1716,8 @@ def scrape_permits_from_stock_dispatch(
                             harvested_indents.add(indent_num)
                             if pi_ok and pi_lines and cost_catalog is not None:
                                 added = cost_cat.upsert_print_indent_lines(
-                                    cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on
+                                    cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on,
+                                    brand_aliases=brand_aliases
                                 )
                                 cost_updates_this_call += added
                                 print(f"   💰 [Cost Harvest] {indent_num}: +{added} SKU rates (Catalog total: {len(cost_catalog.get('skus', {}))})")
@@ -2198,13 +2206,21 @@ def run_scraper_for_credentials(
                 except: pass
                 continue
                 
-            p_recs, p_ok, p_errs = scrape_permits_from_stock_dispatch(
-                driver, wait, target_date, bond_type, status_filter="Pending",
-                lookback_days=lookback_days, completed_cache=completed_cache,
-                cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
-                cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents,
-                max_harvest_indents=max_harvest_indents
+            skip_historical_pending = (
+                cost_catalog_only
+                and target_date.date() < (datetime.now(timezone(timedelta(hours=5, minutes=30))) - timedelta(days=1)).date()
             )
+            if skip_historical_pending:
+                p_recs, p_ok, p_errs = [], True, 0
+                print(f"   ⏭️ [{bond_type}] Historical Cost Harvest ({target_date.strftime('%d-%b-%Y')}): skipping Pending query, scanning Pass Issued directly.")
+            else:
+                p_recs, p_ok, p_errs = scrape_permits_from_stock_dispatch(
+                    driver, wait, target_date, bond_type, status_filter="Pending",
+                    lookback_days=lookback_days, completed_cache=completed_cache,
+                    cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
+                    cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents,
+                    max_harvest_indents=max_harvest_indents
+                )
             c_recs, c_ok, c_errs = scrape_permits_from_stock_dispatch(
                 driver, wait, target_date, bond_type, status_filter="Pass Issued",
                 lookback_days=(lookback_days if cost_catalog_only else dispatched_lookback),
@@ -2327,7 +2343,11 @@ def main():
     cs_user = config.get("CS_USERNAME")
     cs_pass = config.get("CS_PASSWORD")
     
-    completed_cache = load_completed_cache(target_date, lookback_days=args.lookback_days)
+    completed_cache = load_completed_cache(
+        target_date,
+        lookback_days=args.lookback_days,
+        forward_days=(4 if args.cost_catalog_only else 0),
+    )
     backup_dir = automation_utils.get_data_dir()
     os.makedirs(backup_dir, exist_ok=True)
     cost_catalog = cost_cat.load_cost_catalog(backup_dir)

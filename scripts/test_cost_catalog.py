@@ -239,3 +239,101 @@ def test_cost_catalog_api_endpoints_and_bottle_divider():
             assert data["summary"]["total_skus"] >= 1
             found = next((x for x in data["items"] if x["brand_code"] == "1534"), None)
             assert found is not None and found["basic_per_bottle"] == 1279.88
+
+
+def test_merge_catalogs_preserves_dates_and_cleans_price_history():
+    """merge_catalogs must preserve real last_seen_date/last_indent_number and sort/dedup price_history chronologically."""
+    base = {
+        "schema_version": 1,
+        "skus": {
+            "ARAUCOMERLOTREDWINE_750": {
+                "sku_key": "ARAUCOMERLOTREDWINE_750",
+                "brand_code": "1901",
+                "product_name": "ARAUCO MERLOT RED WINE",
+                "canonical_brand": "ARAUCO MERLOT RED WINE",
+                "category": "IMFL",
+                "size_ml": "750",
+                "bpc": 12,
+                "pack_size": "750/12",
+                "basic_per_bottle": 921.67,
+                "landed_per_bottle": 1250.0,
+                "mrp_per_bottle": 1500.0,
+                "last_seen_date": "2026-12-17",
+                "last_indent_number": "IND_NEW",
+                "observations_count": 3,
+                "source": "printindent",
+                "price_history": [
+                    {"date": "2026-12-17", "basic_per_bottle": 921.67, "mrp_per_bottle": 1500.0, "indent_number": ""},
+                    {"date": "2026-12-05", "basic_per_bottle": 853.17, "mrp_per_bottle": 1400.0, "indent_number": "IND_OLD"},
+                    {"date": "2026-12-18", "basic_per_bottle": 921.67, "mrp_per_bottle": 1500.0, "indent_number": ""},
+                ],
+            }
+        },
+        "brand_code_index": {"1901": "ARAUCOMERLOTREDWINE_750"},
+    }
+    incoming = {
+        "schema_version": 1,
+        "skus": {
+            "ARAUCOMERLOTREDWINE_750": {
+                "sku_key": "ARAUCOMERLOTREDWINE_750",
+                "brand_code": "1901",
+                "product_name": "ARAUCO MERLOT RED WINE",
+                "category": "IMFL",
+                "size_ml": "750",
+                "bpc": 12,
+                "pack_size": "750/12",
+                "basic_per_bottle": 853.17,
+                "landed_per_bottle": 1150.0,
+                "mrp_per_bottle": 1400.0,
+                "last_seen_date": "2026-12-05",
+                "last_indent_number": "IND_OLD",
+                "observations_count": 1,
+                "source": "printindent",
+                "price_history": [
+                    {"date": "2026-12-05", "basic_per_bottle": 853.17, "mrp_per_bottle": 1400.0, "indent_number": "IND_OLD"},
+                ],
+            }
+        },
+        "brand_code_index": {"1901": "ARAUCOMERLOTREDWINE_750"},
+    }
+    cc.merge_catalogs(base, incoming)
+    item = base["skus"]["ARAUCOMERLOTREDWINE_750"]
+    # Newer date (2026-12-17) and its real indent number must remain untouched (not stamped with today)
+    assert item["last_seen_date"] == "2026-12-17"
+    assert item["last_indent_number"] == "IND_NEW"
+    assert item["mrp_per_bottle"] == 1500.0
+    # History must be chronologically ordered oldest -> newest with synthetic blank duplicate removed
+    ph = item["price_history"]
+    assert len(ph) == 2
+    assert ph[0]["date"] == "2026-12-05" and ph[0]["mrp_per_bottle"] == 1400.0
+    assert ph[1]["date"] == "2026-12-17" and ph[1]["mrp_per_bottle"] == 1500.0 and ph[1]["indent_number"] == "IND_NEW"
+
+
+def test_teachers_blended_sw_alias_lookup():
+    """TEACHER'S HIGHLAND CREAM BLENDED SW must match TEACHER'S HIGHLAND CREAM BLENDED SCOTCH WHISKY."""
+    aliases = cc.load_brand_aliases_file()
+    cat = cc._empty_catalog()
+    cc.upsert_print_indent_lines(
+        cat,
+        [{
+            "Product Name": "TEACHER'S HIGHLAND CREAM BLENDED SCOTCH WHISKY",
+            "Size": "750",
+            "Pack Size": "750/12",
+            "bpc": 12,
+            "Category": "IMFL",
+            "Basic Per Bottle": 780.00,
+            "Unit MRP": 2100.00,
+        }],
+        indent_number="IND_T1",
+        indent_date="15-Dec-2026",
+        brand_aliases=aliases,
+    )
+    hit = cc.lookup_sku_cost(
+        cat,
+        "TEACHER`S HIGHLAND CREAM BLENDED SW",
+        size_val="750",
+        brand_aliases=aliases,
+    )
+    assert hit is not None
+    assert hit["basic_per_bottle"] == 780.00
+    assert hit["mrp_per_bottle"] == 2100.00
