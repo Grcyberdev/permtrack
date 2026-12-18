@@ -40,7 +40,7 @@ jobs:
 
       - name: Hydrate Permit Backups from GitHub data-store (Zero Fly.io Wakes)
         run: |
-          if git fetch --depth=1 origin data-store:refs/remotes/origin/data-store 2>/dev/null; then
+          if git fetch --depth=1 origin +data-store:refs/remotes/origin/data-store 2>/dev/null; then
             mkdir -p /tmp/ds_pull
             git archive origin/data-store | tar -x -C /tmp/ds_pull
             cp -f /tmp/ds_pull/backup_permits_*.json config/ 2>/dev/null || true
@@ -111,17 +111,24 @@ jobs:
 
       - name: Publish Updated Backups to GitHub data-store Branch
         if: success()
+        env:
+          COST_ONLY: ${{ github.event.client_payload.cost_catalog_only || github.event.inputs.cost_catalog_only || 'false' }}
         run: |
           rm -rf /tmp/ds_stage /tmp/ds_latest
           mkdir -p /tmp/ds_stage /tmp/ds_latest
-          # Re-fetch latest data-store sku_cost_catalog.json right before publish so concurrent runs never drop SKUs
-          if git fetch --depth=1 origin data-store:refs/remotes/origin/data-store 2>/dev/null; then
+          # Re-fetch latest data-store (+ force ref required for orphan branch) so concurrent runs never drop SKUs or newer live permits
+          if git fetch --depth=1 origin +data-store:refs/remotes/origin/data-store 2>/dev/null; then
             git archive origin/data-store | tar -x -C /tmp/ds_latest 2>/dev/null || true
             if [ -f /tmp/ds_latest/sku_cost_catalog.json ] && [ -f config/sku_cost_catalog.json ]; then
               python3 -c "import sys; sys.path.insert(0, 'scripts'); import cost_catalog as cc; r=cc.load_cost_catalog('/tmp/ds_latest'); l=cc.load_cost_catalog('config'); cc.merge_catalogs(r, l); cc.save_cost_catalog('config', r); print('Merged cost catalog:', len(r.get('skus', {})), 'SKUs')"
             fi
           fi
-          cp -f config/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
+          if [ "$COST_ONLY" = "true" ] && ls /tmp/ds_latest/backup_permits_*.json >/dev/null 2>&1; then
+            cp -f /tmp/ds_latest/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
+            echo "🛡️ Cost-only mode: preserved latest live backup_permits_*.json from origin/data-store."
+          else
+            cp -f config/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
+          fi
           cp -f config/sku_cost_catalog.json /tmp/ds_stage/ 2>/dev/null || true
           python scripts/datastore_sync.py build-manifest /tmp/ds_stage --prune
 

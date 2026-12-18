@@ -518,8 +518,8 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
             time.sleep(0.2)
             driver.execute_script("arguments[0].click();", link)
             start_t = time.time()
-            while time.time() - start_t < 7.0:
-                time.sleep(0.3)
+            while time.time() - start_t < 12.0:
+                time.sleep(0.35)
                 all_modals = driver.find_elements(
                     By.XPATH,
                     "//div[contains(@class, 'modal') and (contains(@class, 'in') or contains(@class, 'show') or contains(@style, 'block') or contains(@style, 'display: block'))]"
@@ -531,7 +531,13 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
                     ]
                 for m in reversed(all_modals):
                     txt = (m.text or "").strip()
-                    if (indent_num and indent_num in txt) or ("brand" in txt.lower() and "rate per case" in txt.lower()):
+                    # CRITICAL: When indent_num is known, strictly require indent_num in modal text so we
+                    # NEVER read a previous indent's stale DOM before the new AJAX response finishes rendering.
+                    if indent_num:
+                        if indent_num in txt:
+                            modal_container = m
+                            break
+                    elif "brand" in txt.lower() and "rate per case" in txt.lower():
                         modal_container = m
                         break
                 if modal_container:
@@ -673,43 +679,92 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
 
         if print_window and print_window != main_window:
             driver.switch_to.window(print_window)
-            # Wait for printindent table to load
+            # Wait up to 20s for printindent table to load over Indian proxy
             t_wait = time.time()
-            while time.time() - t_wait < 10.0:
-                ready = driver.execute_script("""
+            ready = False
+            rate_limited_tab = False
+            while time.time() - t_wait < 20.0:
+                check_res = driver.execute_script("""
+                    const bodyTxt = (document.body ? (document.body.innerText || document.body.textContent || '') : '').toLowerCase();
+                    if (bodyTxt.includes('too many requests') || bodyTxt.includes('429')) {
+                        return 'RATE_LIMIT';
+                    }
                     const tables = Array.from(document.querySelectorAll('table'));
                     for (const tbl of tables) {
                         const txt = (tbl.textContent || '').toLowerCase();
-                        if (txt.includes('basic') && txt.includes('mrp')) return true;
+                        if (txt.includes('basic') && txt.includes('mrp')) return 'READY';
                     }
-                    return false;
+                    return 'WAIT';
                 """)
-                if ready:
+                if check_res == "READY":
+                    ready = True
                     break
-                time.sleep(0.3)
+                if check_res == "RATE_LIMIT":
+                    rate_limited_tab = True
+                    break
+                time.sleep(0.35)
+
+            if rate_limited_tab:
+                print(f"   ⏳ [printindent] Tab hit rate-limit for {indent_num}; pausing 65s...")
+                time.sleep(65)
+                try:
+                    driver.refresh()
+                    t_retry = time.time()
+                    while time.time() - t_retry < 20.0:
+                        if driver.execute_script("""
+                            const tables = Array.from(document.querySelectorAll('table'));
+                            return tables.some(t => {
+                                const x = (t.textContent || '').toLowerCase();
+                                return x.includes('basic') && x.includes('mrp');
+                            });
+                        """):
+                            ready = True
+                            break
+                        time.sleep(0.35)
+                except Exception:
+                    pass
 
             # Extract all rows of the cost table in ONE fast JS call using textContent
-            matrix = driver.execute_script("""
-                const tables = Array.from(document.querySelectorAll('table'));
-                let best = null;
-                let bestScore = -1;
-                for (const tbl of tables) {
-                    const txt = (tbl.textContent || '').toLowerCase();
-                    let score = 0;
-                    if (txt.includes('basic')) score += 3;
-                    if (txt.includes('ad valorem')) score += 3;
-                    if (txt.includes('mrp')) score += 3;
-                    if (txt.includes('brand code')) score += 2;
-                    if (score > bestScore) {
-                        bestScore = score;
-                        best = tbl;
+            matrix = []
+            if ready:
+                matrix = driver.execute_script("""
+                    const tables = Array.from(document.querySelectorAll('table'));
+                    let best = null;
+                    let bestScore = -1;
+                    for (const tbl of tables) {
+                        const txt = (tbl.textContent || '').toLowerCase();
+                        let score = 0;
+                        if (txt.includes('basic')) score += 3;
+                        if (txt.includes('ad valorem')) score += 3;
+                        if (txt.includes('mrp')) score += 3;
+                        if (txt.includes('brand code')) score += 2;
+                        if (score > bestScore) {
+                            bestScore = score;
+                            best = tbl;
+                        }
                     }
-                }
-                if (!best || bestScore < 6) return [];
-                return Array.from(best.querySelectorAll('tr')).map(tr =>
-                    Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').trim())
-                );
-            """) or []
+                    if (!best || bestScore < 6) return [];
+                    return Array.from(best.querySelectorAll('tr')).map(tr =>
+                        Array.from(tr.querySelectorAll('th, td')).map(c => (c.textContent || '').trim())
+                    );
+                """) or []
+            else:
+                try:
+                    cur_u = driver.current_url
+                    snip = (driver.execute_script("return (document.body ? document.body.innerText : '').slice(0, 180);") or "").replace("\n", " ")
+                    print(f"   ⚠️ [printindent] Tab timed out for {indent_num} (url={cur_u}): {snip}")
+                except Exception:
+                    print(f"   ⚠️ [printindent] Tab timed out for {indent_num}.")
+
+            if matrix:
+                # Verify printindent page belongs to this indent if an IND code is displayed in the header
+                try:
+                    page_txt_upper = (driver.execute_script("return (document.body ? document.body.innerText : '');") or "").upper()
+                    if indent_num and "IND20" in page_txt_upper and indent_num.upper() not in page_txt_upper:
+                        print(f"   ⚠️ [printindent] Tab indent mismatch for {indent_num}; skipping stale printindent table.")
+                        matrix = []
+                except Exception:
+                    pass
 
             if matrix:
                 cost_lines = cost_cat.parse_print_indent_table_rows(
@@ -1615,6 +1670,93 @@ def scrape_permits_from_stock_dispatch(
             print(f"   📊 Processing page {page_num}: {num_rows} rows found.")
             
             failed_modal_rows = []
+
+            # Fast path for dedicated Cost Catalog Harvest: read all row IDs on page in ONE JS call
+            # so already-priced indents are skipped in <10ms instead of sleeping in purge_all_modals per row.
+            if cost_catalog_only:
+                page_meta = driver.execute_script("""
+                    const tb = document.querySelector('#my-table-sorter tbody, table.dataTable tbody, table tbody');
+                    if (!tb) return [];
+                    return Array.from(tb.querySelectorAll('tr')).map((tr, idx) => {
+                        const tds = Array.from(tr.querySelectorAll('td'));
+                        if (tds.length < 5) return null;
+                        return {
+                            idx,
+                            indent: (tds[1] ? tds[1].innerText : '').trim(),
+                            permit: (tds[2] ? tds[2].innerText : '').trim(),
+                            tp: (tds[3] ? tds[3].innerText : '').trim(),
+                            created_on: (tds[7] ? tds[7].innerText : '').trim()
+                        };
+                    }).filter(Boolean);
+                """) or []
+                skipped_page = 0
+                for meta in page_meta:
+                    if harvest_attempts_this_call >= max_harvest_indents:
+                        print(f"   ✅ [Cost Harvest] Reached polite batch cap ({max_harvest_indents} indents) for {bond_type} {status_filter}; stopping cleanly.")
+                        break
+                    indent_num = meta.get("indent") or ""
+                    permit_num = meta.get("permit") or ""
+                    created_on = meta.get("created_on") or target_date.strftime("%d-%b-%Y")
+                    if not indent_num or indent_num in harvested_indents:
+                        continue
+                    cached_items = (completed_cache or {}).get(indent_num) or (completed_cache or {}).get(permit_num)
+                    if cached_items and not _needs_cost_refresh(cached_items, cost_catalog, max_age_days=30, brand_aliases=brand_aliases):
+                        harvested_indents.add(indent_num)
+                        skipped_page += 1
+                        continue
+
+                    # Only touch Selenium DOM for indents that genuinely need cost harvesting
+                    try:
+                        while len(driver.window_handles) > 1:
+                            try:
+                                driver.switch_to.window(driver.window_handles[-1])
+                                driver.close()
+                            except Exception:
+                                break
+                        if driver.window_handles:
+                            driver.switch_to.window(driver.window_handles[0])
+                        purge_all_modals(driver)
+                        tb_now = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#my-table-sorter tbody, table.dataTable tbody, table tbody")))
+                        cur_rows = tb_now.find_elements(By.TAG_NAME, "tr")
+                        r_idx = int(meta["idx"])
+                        if r_idx >= len(cur_rows):
+                            continue
+                        cols = cur_rows[r_idx].find_elements(By.TAG_NAME, "td")
+                        if len(cols) < 5:
+                            continue
+                        print(f"   🔎 [Cost Harvest {harvest_attempts_this_call+1}/{max_harvest_indents}] Opening {indent_num} (page {page_num}, row {r_idx+1})...")
+                        harvest_attempts_this_call += 1
+                        try:
+                            pi_lines, pi_ok = open_and_parse_print_indent(
+                                driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                            )
+                        except Exception as e_pi_rate:
+                            if "too many requests" in str(e_pi_rate).lower() or "alert" in str(e_pi_rate).lower():
+                                print("   ⏳ [Cost Harvest] Portal rate-limit alert detected; pausing 65s...")
+                                try:
+                                    driver.switch_to.alert.accept()
+                                except Exception:
+                                    pass
+                                time.sleep(65)
+                                pi_lines, pi_ok = open_and_parse_print_indent(
+                                    driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                                )
+                            else:
+                                pi_lines, pi_ok = [], False
+                        harvested_indents.add(indent_num)
+                        if pi_ok and pi_lines and cost_catalog is not None:
+                            added = cost_cat.upsert_print_indent_lines(
+                                cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on,
+                                brand_aliases=brand_aliases
+                            )
+                            cost_updates_this_call += added
+                            print(f"   💰 [Cost Harvest] {indent_num}: +{added} SKU rates (Catalog total: {len(cost_catalog.get('skus', {}))})")
+                        time.sleep(0.8)
+                    except Exception as e_hc:
+                        print(f"   ⚠️ [Cost Harvest] Error on {indent_num}: {e_hc}")
+                if skipped_page:
+                    print(f"   ⚡ [Cost Harvest] Page {page_num}: fast-skipped {skipped_page} already-priced indents.")
+                num_rows = 0  # Skip standard Pass 1 loop below
             
             # Pass 1: Parse table rows on current page
             for i in range(num_rows):
