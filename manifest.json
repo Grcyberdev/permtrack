@@ -1,0 +1,34 @@
+{
+  "file_count": 5,
+  "files": {
+    "backup_permits_20261217_000000.json": {
+      "mtime": 1797681474.896,
+      "sha256": "4cc5373d04ab622d3ed50efc3721677bf929ac8b6630f765db7485793a9c936f",
+      "size": 1058805
+    },
+    "backup_permits_20261218_000000.json": {
+      "mtime": 1797681474.896,
+      "sha256": "8448dc5d76f682d43a0bb9ed5efa542e8a75d42f1475dbd9ae6812e55d51f2fc",
+      "size": 1471100
+    },
+    "backup_permits_20261219_000000.json": {
+      "mtime": 1797681474.896,
+      "sha256": "58fcc77859ddf81e6314f857adc20df32118d340b267cac591672e227740ad8d",
+      "size": 878910
+    },
+    "backup_permits_latest.json": {
+      "mtime": 1797681474.897,
+      "sha256": "83588bf857fc3b3e6f1492bea2265e4b2fb0474ae1e29ac8f238e1f7947bd52d",
+      "size": 45922
+    },
+    "sku_cost_catalog.json": {
+      "mtime": 1797681474.898,
+      "sha256": "f23a9e2520bff237cbe8d41c646949319a7f362f27a6525bfaf238e48e58e4ee",
+      "size": 770112
+    }
+  },
+  "schema_version": 1,
+  "updated_at_display": "19 Dec, 05:27 PM",
+  "updated_at_iso": "2026-12-19T17:27:54+05:30",
+  "updated_at_ts": 1797681474.898
+}
