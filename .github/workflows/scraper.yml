@@ -106,6 +106,8 @@ jobs:
             CMD="$CMD --cost-catalog-only"
           fi
           
+          touch /tmp/scrape_start_marker
+          sleep 1
           echo "🚀 Executing: $CMD"
           eval $CMD
 
@@ -126,6 +128,18 @@ jobs:
           if [ "$COST_ONLY" = "true" ] && ls /tmp/ds_latest/backup_permits_*.json >/dev/null 2>&1; then
             cp -f /tmp/ds_latest/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
             echo "🛡️ Cost-only mode: preserved latest live backup_permits_*.json from origin/data-store."
+          elif ls /tmp/ds_latest/backup_permits_*.json >/dev/null 2>&1; then
+            # Start from latest origin/data-store snapshot so concurrent/cron runs on other dates are never clobbered
+            cp -f /tmp/ds_latest/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
+            UPDATED_COUNT=0
+            for f in config/backup_permits_*.json; do
+              [ -f "$f" ] || continue
+              if [ ! -f /tmp/scrape_start_marker ] || [ "$f" -nt /tmp/scrape_start_marker ]; then
+                cp -f "$f" /tmp/ds_stage/
+                UPDATED_COUNT=$((UPDATED_COUNT + 1))
+              fi
+            done
+            echo "📦 Staged ${UPDATED_COUNT} updated backup file(s) on top of latest origin/data-store snapshot."
           else
             cp -f config/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
           fi
