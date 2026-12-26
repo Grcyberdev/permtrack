@@ -68,10 +68,22 @@ def navigate_to_url_with_retry(driver, url, max_retries=5, wait_time=5, page_loa
         "err_proxy_connection_failed",
     )
 
+    fatal_proxy_patterns = (
+        "socks_connection_failed",
+        "socks_server_responded",
+        "err_tunnel_connection_failed",
+        "err_proxy_connection_failed",
+    )
+
     if page_load_timeout is None:
         # Use 60s timeout for login page so dead/blocked connections fail fast,
-        # and 240s for heavy authenticated portal queries (e.g. IMFL stockdispatch).
-        page_load_timeout = 60 if "site/login" in (url or "").lower() else 240
+        # and 180s for heavy authenticated portal queries (e.g. IMFL stockdispatch).
+        page_load_timeout = 60 if "site/login" in (url or "").lower() else 180
+
+    using_indian_proxy = (
+        os.environ.get("USE_INDIAN_PROXY") == "true"
+        or bool(os.environ.get("INDIAN_PROXY"))
+    )
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -109,6 +121,19 @@ def navigate_to_url_with_retry(driver, url, max_retries=5, wait_time=5, page_loa
 
             if any(pat in error_msg for pat in retryable_patterns):
                 print(f"   ⚠️ Navigation failed (Attempt {attempt}/{max_retries}): {str(e).splitlines()[0] if str(e) else e}")
+
+                # Fail fast on dead Indian proxy tunnels so caller rotates proxy immediately
+                if using_indian_proxy and any(fp in error_msg for fp in fatal_proxy_patterns):
+                    if attempt >= 2:
+                        print("   🚨 Dead Indian proxy tunnel detected; aborting retries immediately for proxy rotation.")
+                        raise e
+                    print("   ♻️ Proxy tunnel error; retrying once in 2s...")
+                    try:
+                        driver.execute_script("window.stop();")
+                    except Exception:
+                        pass
+                    time.sleep(2)
+                    continue
                 
                 # Request a new Tor IP before retrying
                 if os.environ.get("USE_TOR_PROXY") == "true":
@@ -693,6 +718,21 @@ def login_to_portal(driver, portal_url, username, password, max_retries=12):
 
     wait = WebDriverWait(driver, 20)
     login_success = False
+    consecutive_network_errors = 0
+    proxy_network_error_patterns = (
+        "socks_connection_failed",
+        "socks_server_responded",
+        "err_proxy_connection_failed",
+        "err_tunnel_connection_failed",
+        "err_connection_refused",
+        "err_connection_reset",
+        "err_connection_closed",
+        "err_connection_timed_out",
+        "err_timed_out",
+        "chrome error page",
+        "timed out",
+        "timeout",
+    )
 
     for attempt in range(max_retries):
         if is_logged_in(driver):
@@ -718,13 +758,13 @@ def login_to_portal(driver, portal_url, username, password, max_retries=12):
                         driver.execute_script("arguments[0].click();", refresh_btns[0])
                         time.sleep(2.5)
                     else:
-                        navigate_to_url_with_retry(driver, portal_url, max_retries=3, wait_time=4)
+                        navigate_to_url_with_retry(driver, portal_url, max_retries=2, wait_time=3)
                         time.sleep(2)
                 except Exception:
-                    navigate_to_url_with_retry(driver, portal_url, max_retries=3, wait_time=4)
+                    navigate_to_url_with_retry(driver, portal_url, max_retries=2, wait_time=3)
                     time.sleep(2)
             else:
-                navigate_to_url_with_retry(driver, portal_url, max_retries=3, wait_time=4)
+                navigate_to_url_with_retry(driver, portal_url, max_retries=2, wait_time=3)
                 time.sleep(2)
 
             if is_logged_in(driver):
@@ -741,6 +781,7 @@ def login_to_portal(driver, portal_url, username, password, max_retries=12):
                     pass
 
             user_elem = wait.until(EC.presence_of_element_located((By.ID, "LoginForm_username")))
+            consecutive_network_errors = 0
             user_elem.clear()
             user_elem.send_keys(username)
             
@@ -823,7 +864,20 @@ def login_to_portal(driver, portal_url, username, password, max_retries=12):
                     err_txt = " | ".join([e.text.strip() for e in err_elems if e.text.strip()])
                 print(f"⚠️ Login attempt {attempt + 1} did not succeed. (Title: {driver.title}, Msg: {err_txt or 'Invalid captcha/credentials'})")
         except Exception as e:
-            print(f"⚠️ Error during login attempt {attempt + 1}: {str(e).splitlines()[0] if str(e) else e} (Current URL: {driver.current_url})")
+            err_str = str(e) or ""
+            err_low = err_str.lower()
+            try:
+                cur_u = driver.current_url
+            except Exception:
+                cur_u = "<unavailable>"
+            print(f"⚠️ Error during login attempt {attempt + 1}: {err_str.splitlines()[0] if err_str else e} (Current URL: {cur_u})")
+            if any(pat in err_low for pat in proxy_network_error_patterns):
+                consecutive_network_errors += 1
+                if consecutive_network_errors >= 2:
+                    print("🚨 Aborting login after 2 consecutive proxy/network failures so scraper can rotate proxy immediately.")
+                    break
+            else:
+                consecutive_network_errors = 0
 
     if not login_success:
         try:

@@ -675,3 +675,99 @@ def get_reconciliation_summary(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         "fulfilled_carry_overs_count": fulfilled_carry_overs,
         "aging_breakdown": aging_breakdown
     }
+
+
+def is_form34_verified_indent(items: List[Dict[str, Any]]) -> bool:
+    """
+    Returns True if a completed indent's SKU lines came from an official Form-34 scrape
+    (characterized by a non-empty Vehicle Number or positive Bulk Litres).
+    Modal-only fallbacks leave Vehicle Number blank and Bulk Litres at 0.0.
+    """
+    if not items:
+        return False
+    for it in items:
+        if str(it.get("Vehicle Number") or "").strip():
+            return True
+        try:
+            if float(it.get("Bulk Litres") or 0) > 0:
+                return True
+        except (ValueError, TypeError):
+            pass
+    return False
+
+
+def has_bl_quantity_mismatch(items: List[Dict[str, Any]]) -> bool:
+    """
+    Detects Form-34 rows whose Cases/Bottles contradict their official Bulk Litres
+    (e.g. a loose-bottle row with Cases=0, Bottles=6, BL=4.5 whose Cases was overwritten
+    with Cases>0 from a mismatched modal row).
+    """
+    if not items:
+        return False
+    from automation_utils import get_bottles_per_case
+    for it in items:
+        try:
+            bl = float(it.get("Bulk Litres") or 0)
+        except (ValueError, TypeError):
+            continue
+        if bl <= 0:
+            continue
+        size_str = str(it.get("Size") or "")
+        pack_str = str(it.get("Pack Size") or "")
+        m = _RE_DIGITS.search(size_str or pack_str)
+        if not m:
+            continue
+        vol_ml = int(m.group(0))
+        if vol_ml <= 0:
+            continue
+        bpc = get_bottles_per_case(size_str, pack_str)
+        try:
+            cases = float(it.get("Cases") or 0)
+            bottles = int(float(it.get("Bottles") or 0))
+        except (ValueError, TypeError):
+            continue
+        expected_bl = ((cases * bpc) + bottles) * vol_ml / 1000.0
+        if abs(expected_bl - bl) > max(1.0, bl * 0.15):
+            return True
+    return False
+
+
+def detect_corrupted_indents(records_by_indent: Dict[str, List[Dict[str, Any]]]) -> Set[str]:
+    """
+    Identifies completed indent IDs that should NOT be trusted from cache and SHOULD be
+    superseded by a fresh Form-34 verified scrape (even if true cases < previously saved cases):
+      1. Unverified modal-only fallbacks (no Vehicle Number and all Bulk Litres == 0).
+      2. Rows with Bulk Litres vs Cases/Bottles quantity corruption.
+      3. Vehicle-less indents sharing an identical multi-item / high-volume SKU fingerprint
+         with another indent in the same batch (stale-modal clones).
+    """
+    corrupted: Set[str] = set()
+    fp_to_iids: Dict[tuple, List[str]] = {}
+
+    for iid, items in (records_by_indent or {}).items():
+        if not items:
+            continue
+        if not is_form34_verified_indent(items) or has_bl_quantity_mismatch(items):
+            corrupted.add(iid)
+        fp = tuple(sorted(
+            (
+                normalize_brand_key(it.get("Product Name")),
+                normalize_size(it.get("Size")),
+                int(float(it.get("Cases") or 0)),
+                int(float(it.get("Bottles") or 0)),
+            )
+            for it in items
+        ))
+        fp_to_iids.setdefault(fp, []).append(iid)
+
+    for fp, iids in fp_to_iids.items():
+        if len(iids) < 2:
+            continue
+        for iid in iids:
+            items = records_by_indent.get(iid) or []
+            has_veh = any(str(it.get("Vehicle Number") or "").strip() for it in items)
+            tot_cases = sum(float(it.get("Cases") or 0) for it in items)
+            if not has_veh and (len(items) >= 2 or tot_cases >= 10):
+                corrupted.add(iid)
+
+    return corrupted

@@ -5,7 +5,9 @@ if hasattr(sys.stdout, 'reconfigure'):
     try: sys.stdout.reconfigure(line_buffering=True)
     except: pass
 
+import glob
 import json
+import re
 import time
 import argparse
 import requests
@@ -28,7 +30,10 @@ from reconciler import (
     parse_date_str,
     get_unique_permit_key,
     get_unique_indent_id,
-    get_record_effective_date_key
+    get_record_effective_date_key,
+    is_form34_verified_indent,
+    has_bl_quantity_mismatch,
+    detect_corrupted_indents,
 )
 import cost_catalog as cost_cat
 
@@ -190,18 +195,30 @@ def get_next_page_button(driver):
     return None
 
 def purge_all_modals(driver):
-    """Safely closes, hides, and resets all modal and dialog elements in DOM without destroying container elements."""
+    """Safely closes, hides, and clears stale modal body content without destroying container elements."""
     try:
         driver.execute_script("""
             if (window.$ && $.fn && $.fn.modal) {
                 try { $('.modal').modal('hide'); } catch(e) {}
             }
-            // Safely reset modal display without breaking Bootstrap visibility bindings
+            // Safely reset modal display and purge stale retailer SKU tables inside hidden modals
+            // without touching the main dashboard table (#my-table-sorter) or container elements.
             document.querySelectorAll('.modal, [class*="popup"], [role="dialog"], [id*="modal"], [id*="popup"]').forEach(el => {
                 try {
+                    if (el.querySelector('#my-table-sorter')) return;
                     el.classList.remove('in', 'show');
                     el.style.removeProperty('display');
                     el.setAttribute('aria-hidden', 'true');
+                    el.querySelectorAll('.modal-body, .popup-body').forEach(b => {
+                        if (!b.querySelector('#my-table-sorter')) {
+                            b.innerHTML = '';
+                        }
+                    });
+                    el.querySelectorAll('table').forEach(t => {
+                        if (t.id !== 'my-table-sorter' && !t.classList.contains('dataTable')) {
+                            t.innerHTML = '';
+                        }
+                    });
                 } catch(e) {}
             });
             // Clean up dark overlay backdrops
@@ -217,7 +234,7 @@ def purge_all_modals(driver):
 def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=None, permit_num=None):
     """
     Purges old modals, clicks target column link (e.g. Col 1 for Indent or Col 2 for Transport Permit),
-    waits for modal matching indent_num, permit_num, or visible active product table,
+    waits for modal STRICTLY matching indent_num or permit_num (never accepting stale DOM from another indent),
     and extracts individual brand lines AND official bottom 'Total' row.
     Returns: (brand_lines, tot_cases, tot_bottles, success_bool)
     """
@@ -251,6 +268,10 @@ def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=N
     try:
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", link_elem)
     except: pass
+
+    m_ind_num = re.search(r'\d{5,}', indent_num) if indent_num else None
+    m_pmt_num = re.search(r'\d{5,}', permit_num) if permit_num else None
+    has_identity_constraint = bool((indent_num and indent_num.strip()) or (permit_num and permit_num.strip()))
     
     modal_container = None
     for attempt in range(4):
@@ -258,7 +279,7 @@ def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=N
             driver.execute_script("arguments[0].click();", link_elem)
             time.sleep(1.0 + (attempt * 0.5))
             
-            for wait_step in range(12):
+            for wait_step in range(22):
                 all_modals = driver.find_elements(By.XPATH, "//div[contains(@class, 'modal') and (contains(@class, 'in') or contains(@class, 'show') or contains(@style, 'block') or contains(@style, 'display: block'))]")
                 if not all_modals:
                     all_modals = [m for m in driver.find_elements(By.XPATH, "//div[contains(@class, 'modal') or contains(@class, 'popup') or @role='dialog']") if m.is_displayed()]
@@ -266,34 +287,51 @@ def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=N
                 for m in reversed(all_modals):
                     try:
                         txt = m.get_attribute("innerText") or ""
-                        # Primary: Check if modal contains indent_num or permit_num or digits
-                        if indent_num and indent_num in txt:
-                            modal_container = m
-                            break
-                        if permit_num and permit_num in txt:
-                            modal_container = m
-                            break
-                        import re
-                        m_num = re.search(r'\d{5,}', indent_num) if indent_num else None
-                        if m_num and m_num.group(0) in txt:
-                            modal_container = m
-                            break
-                        # Secondary: If modal is actively displayed and contains product/brand table
-                        m_tables = m.find_elements(By.XPATH, ".//table")
-                        if m_tables:
-                            t_txt = m_tables[0].get_attribute("innerText").lower()
-                            if any(k in t_txt for k in ["brand", "product", "item", "cases", "bottles", "category"]):
-                                modal_container = m
-                                break
+                        # STRICT identity verification: when indent_num or permit_num is known,
+                        # NEVER accept an arbitrary displayed modal without matching its ID.
+                        if has_identity_constraint:
+                            matched_id = False
+                            if indent_num and indent_num in txt:
+                                matched_id = True
+                            elif permit_num and permit_num in txt:
+                                matched_id = True
+                            elif m_ind_num and m_ind_num.group(0) in txt:
+                                matched_id = True
+                            elif m_pmt_num and m_pmt_num.group(0) in txt:
+                                matched_id = True
+                            if matched_id:
+                                # Ensure the product table has also rendered inside the modal
+                                m_tables = m.find_elements(By.XPATH, ".//table")
+                                if m_tables and len(m_tables[0].find_elements(By.XPATH, ".//tr")) > 0:
+                                    modal_container = m
+                                    break
+                        else:
+                            # Only allowed when caller did not provide indent_num or permit_num
+                            m_tables = m.find_elements(By.XPATH, ".//table")
+                            if m_tables:
+                                t_txt = (m_tables[0].get_attribute("innerText") or "").lower()
+                                if any(k in t_txt for k in ["brand", "product", "item", "cases", "bottles", "category"]):
+                                    modal_container = m
+                                    break
                     except: pass
                 if modal_container: break
-                time.sleep(0.4)
+                time.sleep(0.5)
                 
             if modal_container: break
             purge_all_modals(driver)
             time.sleep(0.5)
         except Exception as e:
-            print(f"   ⚠️ Retry {attempt+1} opening modal for {indent_num}: {e}")
+            err_low = str(e).lower()
+            if "too many requests" in err_low or "unexpected alert" in err_low:
+                print(f"   ⏳ [Modal] Rate-limit alert on {indent_num}; pausing 65s...")
+                try:
+                    driver.switch_to.alert.accept()
+                except Exception:
+                    pass
+                time.sleep(65)
+            else:
+                print(f"   ⚠️ Retry {attempt+1} opening modal for {indent_num}: {e}")
+            purge_all_modals(driver)
             
     if not modal_container:
         print(f"   ⚠️ Warning: Could not find matching modal for indent {indent_num}")
@@ -386,7 +424,6 @@ def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=N
                     
                     # Read Total Row at bottom
                     if "total" in first_cell.lower() or "total" in row_text:
-                        import re
                         for c_idx, cell in enumerate(cols_r):
                             c_text = cell.get_attribute("innerText").strip().replace(',', '')
                             num_match = re.search(r'\b\d+(?:\.\d+)?\b', c_text)
@@ -887,11 +924,13 @@ def _needs_cost_refresh(brand_lines, catalog, max_age_days=7, brand_aliases=None
             return True
     return False
 
-def open_and_parse_form34(driver, wait, indent_num, cols):
+def open_and_parse_form34(driver, wait, indent_num, cols, permit_num="", transit_pass=""):
     """
     Opens Form-34 from the 'Form 34' column (printer icon), switches to the Form-34 tab,
-    extracts official Vehicle Number, Challan Date, Licensee Name, Category, exact Pack Size,
-    Cases, Bottles, BL (Bulk Litres), and LPL, then closes the tab and returns to main window.
+    actively polls for full Form-34 table render (handling slow proxies and 429 rate limits),
+    verifies pass identity, extracts official Vehicle Number, Challan Date, Licensee Name,
+    Category, exact Pack Size, Cases, Bottles, BL (Bulk Litres), and LPL, then closes the tab
+    and returns to main window.
     Returns: (brand_lines, tot_cases, tot_bottles, vehicle_no, challan_date, licensee_name, success_bool)
     """
     form34_btn = None
@@ -911,42 +950,111 @@ def open_and_parse_form34(driver, wait, indent_num, cols):
         return [], 0, 0, "", "", "", False
 
     main_window = driver.current_window_handle
-    handles_before = driver.window_handles
+    handles_before = set(driver.window_handles)
     
     try:
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", form34_btn)
         time.sleep(0.3)
         driver.execute_script("arguments[0].click();", form34_btn)
-        time.sleep(1.5)
-        
-        handles_after = driver.window_handles
+
+        # Actively poll up to 12s for the Form-34 tab to open over slow Indian proxies
         form34_window = None
-        for h in handles_after:
-            if h not in handles_before:
-                form34_window = h
+        tab_deadline = time.time() + 12.0
+        while time.time() < tab_deadline:
+            handles_after = driver.window_handles
+            for h in handles_after:
+                if h not in handles_before:
+                    form34_window = h
+                    break
+            if form34_window:
                 break
-                
-        if not form34_window and len(handles_after) > 1:
-            form34_window = handles_after[-1]
-            
+            time.sleep(0.4)
+
+        if not form34_window and len(driver.window_handles) > 1:
+            for h in reversed(driver.window_handles):
+                if h != main_window:
+                    form34_window = h
+                    break
+
         if form34_window and form34_window != main_window:
             driver.switch_to.window(form34_window)
-            time.sleep(1.0)
         else:
-            # Check if this page is really Form-34 or still the main dashboard
+            # Check if this page navigated in-place to Form-34 or is still the main dashboard
             page_check = ""
             try: page_check = driver.find_element(By.TAG_NAME, "body").text.upper()
             except: pass
             if not any(k in page_check for k in ["FORM NO. 34", "FORM-34", "FORM 34", "TRANSPORT PASS", "CHALLAN"]):
                 return [], 0, 0, "", "", "", False
-            time.sleep(1.0)
-            
+
+        # Actively poll up to 20s for Form-34 body + table to finish rendering (with 429 retry)
         page_text = ""
-        try:
-            page_text = driver.find_element(By.TAG_NAME, "body").text
-        except: pass
+        retried_429 = False
+        render_deadline = time.time() + 20.0
+        while time.time() < render_deadline:
+            try:
+                page_text = driver.find_element(By.TAG_NAME, "body").text or ""
+            except Exception:
+                page_text = ""
+            upper_text = page_text.upper()
+
+            if ("429" in upper_text and "TOO MANY" in upper_text) or "TOO MANY REQUESTS" in upper_text:
+                if not retried_429:
+                    retried_429 = True
+                    print(f"   ⏳ [Form-34] Portal 429 Too Many Requests for {indent_num}; pausing 65s and refreshing...")
+                    time.sleep(65)
+                    try:
+                        driver.refresh()
+                    except Exception:
+                        pass
+                    render_deadline = time.time() + 20.0
+                    continue
+                else:
+                    break
+
+            has_form_marker = any(k in upper_text for k in ["FORM NO. 34", "FORM-34", "FORM 34", "TRANSPORT PASS", "CHALLAN", "BULK LITRE", "VEHICLE NO"])
+            if has_form_marker:
+                try:
+                    non_main_tables = [
+                        t for t in driver.find_elements(By.XPATH, "//table")
+                        if "my-table-sorter" not in (t.get_attribute("id") or "").lower()
+                    ]
+                    if non_main_tables and any(len(t.find_elements(By.XPATH, ".//tr")) >= 2 for t in non_main_tables):
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.5)
+
+        if not page_text:
+            try:
+                page_text = driver.find_element(By.TAG_NAME, "body").text or ""
+            except Exception:
+                page_text = ""
+
+        # Identity sanity guard: if Form-34 explicitly displays a different Transit Pass / Indent ID
+        # than the target row, reject it so a stale tab can never contaminate another indent.
+        if page_text and (transit_pass or permit_num or indent_num):
+            page_upper = page_text.upper()
+            expected_tokens = []
+            for tok in (transit_pass, permit_num, indent_num):
+                t_clean = str(tok or "").strip().upper()
+                if t_clean:
+                    expected_tokens.append(t_clean)
+                    m_digits = re.search(r'\d{5,}', t_clean)
+                    if m_digits:
+                        expected_tokens.append(m_digits.group(0))
+            found_tps = set(re.findall(r'\bTP\d{10,}\b', page_upper))
+            tp_clean = str(transit_pass or "").strip().upper()
+            if tp_clean and found_tps and tp_clean not in found_tps:
+                print(f"   ⚠️ [Form-34] Tab identity mismatch for {indent_num}: expected {tp_clean}, saw {sorted(found_tps)}. Rejecting tab.")
+                while len(driver.window_handles) > 1:
+                    try:
+                        driver.switch_to.window(driver.window_handles[-1])
+                        driver.close()
+                    except: break
+                if driver.window_handles:
+                    driver.switch_to.window(driver.window_handles[0])
+                return [], 0, 0, "", "", "", False
         
-        import re
         # 1. Extract Vehicle Number
         vehicle_no = ""
         m_veh = re.search(r'through\s+Vehicle\s+No\.?\s*([A-Za-z0-9]+)', page_text, re.IGNORECASE)
@@ -1329,10 +1437,14 @@ def merge_brand_data(f34_lines, modal_lines):
             m_match = modal_lines[match_idx]
             if m_match.get("Total MRP", 0.0) > 0:
                 f_copy["Total MRP"] = m_match.get("Total MRP", 0.0)
-            if f_copy.get("Cases", 0) == 0 and m_match.get("Cases", 0) > 0:
-                f_copy["Cases"] = m_match.get("Cases", 0)
-            if f_copy.get("Bottles", 0) == 0 and m_match.get("Bottles", 0) > 0:
-                f_copy["Bottles"] = m_match.get("Bottles", 0)
+            # Form-34 is the official physical dispatch source of truth: ONLY backfill Cases/Bottles
+            # from modal if BOTH Cases AND Bottles are zero on Form-34 (never overwrite a genuine
+            # loose-bottle-only row like Cases=0, Bottles=6 with Cases>0 from a modal row!).
+            if f_copy.get("Cases", 0) == 0 and f_copy.get("Bottles", 0) == 0:
+                if m_match.get("Cases", 0) > 0:
+                    f_copy["Cases"] = m_match.get("Cases", 0)
+                if m_match.get("Bottles", 0) > 0:
+                    f_copy["Bottles"] = m_match.get("Bottles", 0)
                 
         merged_lines.append(f_copy)
         
@@ -1532,7 +1644,13 @@ def load_completed_cache(target_date, lookback_days=7, forward_days=0):
                         if key:
                             file_indents.setdefault(key, []).append(r)
                 
+                corrupted_in_file = detect_corrupted_indents(file_indents)
+                if corrupted_in_file:
+                    print(f"   🩺 [Cache] Excluding {len(corrupted_in_file)} unverified/corrupted indent(s) from {os.path.basename(fpath)} so they self-heal via Form-34.")
+
                 for key, items in file_indents.items():
+                    if key in corrupted_in_file:
+                        continue
                     ind_k = (items[0].get("Indent Number") or "").strip()
                     pmt_k = (items[0].get("Permit Number") or "").strip()
                     if (ind_k and ind_k in seen_indents) or (pmt_k and pmt_k in seen_indents):
@@ -1648,7 +1766,6 @@ def scrape_permits_from_stock_dispatch(
             info_elems = driver.find_elements(By.CSS_SELECTOR, "#my-table-sorter_info, .dataTables_info, div[id*='info']")
             for el in info_elems:
                 txt = el.text.strip()
-                import re
                 m = re.search(r'of\s+([0-9,]+)\s+entries', txt, re.IGNORECASE)
                 if m:
                     expected_total_entries = int(m.group(1).replace(',', ''))
@@ -1867,31 +1984,40 @@ def scrape_permits_from_stock_dispatch(
                         continue
                     
                     if is_completed:
-                        # ⚡ Fast cache check: If already scraped & verified in cache, skip Form-34 tab cycle
+                        # ⚡ Fast cache check: ONLY skip Form-34 if cached indent is Form-34 verified
+                        # (has Vehicle Number or Bulk Litres > 0) and free of BL quantity corruption.
                         cache_k = (indent_num or "").strip()
                         alt_k = (permit_num or "").strip()
                         cached_items = (completed_cache or {}).get(cache_k) or (completed_cache or {}).get(alt_k)
-                        if cached_items and len(cached_items) > 0:
-                            if all(it.get("Product Name") and (it.get("Cases", 0) > 0 or it.get("Bottles", 0) > 0 or it.get("Total MRP", 0) > 0) for it in cached_items):
-                                # Opportunistic 1-time printindent cost catch-up if any SKU in this cached indent is missing from cost catalog
-                                if scrape_print_indent and cost_catalog is not None and indent_num and indent_num not in harvested_indents and _needs_cost_refresh(cached_items, cost_catalog, max_age_days=14):
-                                    pi_lines, pi_ok = open_and_parse_print_indent(
-                                        driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                        if (
+                            cached_items
+                            and len(cached_items) > 0
+                            and is_form34_verified_indent(cached_items)
+                            and not has_bl_quantity_mismatch(cached_items)
+                            and all(it.get("Product Name") and (it.get("Cases", 0) > 0 or it.get("Bottles", 0) > 0 or it.get("Total MRP", 0) > 0) for it in cached_items)
+                        ):
+                            # Opportunistic 1-time printindent cost catch-up if any SKU in this cached indent is missing from cost catalog
+                            if scrape_print_indent and cost_catalog is not None and indent_num and indent_num not in harvested_indents and _needs_cost_refresh(cached_items, cost_catalog, max_age_days=14, brand_aliases=brand_aliases):
+                                pi_lines, pi_ok = open_and_parse_print_indent(
+                                    driver, wait, indent_num, cols, bond_type=bond_type, indent_date=created_on
+                                )
+                                harvested_indents.add(indent_num)
+                                if pi_ok and pi_lines:
+                                    added = cost_cat.upsert_print_indent_lines(
+                                        cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on,
+                                        brand_aliases=brand_aliases
                                     )
-                                    harvested_indents.add(indent_num)
-                                    if pi_ok and pi_lines:
-                                        added = cost_cat.upsert_print_indent_lines(
-                                            cost_catalog, pi_lines, indent_number=indent_num, indent_date=created_on
-                                        )
-                                        cost_updates_this_call += added
-                                        print(f"   💰 [Cost Sync] Captured {added} SKU rates from {indent_num} (printindent)")
-                                print(f"   ⚡ [{i+1}/{num_rows}] Indent {indent_num or permit_num} cached ({len(cached_items)} SKUs). Skipping Form-34.")
-                                results.extend(cached_items)
-                                continue
+                                    cost_updates_this_call += added
+                                    print(f"   💰 [Cost Sync] Captured {added} SKU rates from {indent_num} (printindent)")
+                            print(f"   ⚡ [{i+1}/{num_rows}] Indent {indent_num or permit_num} cached ({len(cached_items)} SKUs). Skipping Form-34.")
+                            results.extend(cached_items)
+                            continue
 
                         f34_lines, f34_c, f34_b, f34_veh, f34_date, f34_lic, f34_ok = [], 0, 0, "", "", "", False
                         try:
-                            f34_lines, f34_c, f34_b, f34_veh, f34_date, f34_lic, f34_ok = open_and_parse_form34(driver, wait, indent_num, cols)
+                            f34_lines, f34_c, f34_b, f34_veh, f34_date, f34_lic, f34_ok = open_and_parse_form34(
+                                driver, wait, indent_num, cols, permit_num=permit_num, transit_pass=transit_pass
+                            )
                         except Exception as e_f34:
                             print(f"   ℹ️ Form-34 error for {indent_num}: {e_f34}")
                             
@@ -1940,8 +2066,16 @@ def scrape_permits_from_stock_dispatch(
                                 driver, wait, indent_num, cols, brand_lines, tot_cases, tot_bottles
                             )
 
-                        # Official printindent cost capture (Basic Bond Billing + Ad Valorem + VAT + TPF + Unit MRP)
-                        if scrape_print_indent and extract_success and brand_lines and indent_num and indent_num not in harvested_indents:
+                        # Official printindent cost capture ONLY when any SKU in this indent is missing or stale (>14d) in cost catalog
+                        # (avoids hammering portal with redundant printindent tabs and triggering 429 rate limits).
+                        if (
+                            scrape_print_indent
+                            and extract_success
+                            and brand_lines
+                            and indent_num
+                            and indent_num not in harvested_indents
+                            and _needs_cost_refresh(brand_lines, cost_catalog, max_age_days=14, brand_aliases=brand_aliases)
+                        ):
                             try:
                                 pi_lines, pi_ok = open_and_parse_print_indent(
                                     driver, wait, indent_num, cols, bond_type=bond_type, indent_date=challan_date or created_on
@@ -1951,7 +2085,8 @@ def scrape_permits_from_stock_dispatch(
                                     attach_print_indent_costs(brand_lines, pi_lines)
                                     if cost_catalog is not None:
                                         added = cost_cat.upsert_print_indent_lines(
-                                            cost_catalog, pi_lines, indent_number=indent_num, indent_date=challan_date or created_on
+                                            cost_catalog, pi_lines, indent_number=indent_num, indent_date=challan_date or created_on,
+                                            brand_aliases=brand_aliases
                                         )
                                         cost_updates_this_call += added
                                         print(f"   💰 [printindent] {indent_num}: captured {added} SKU cost lines (Basic + MRP)")
@@ -2002,7 +2137,6 @@ def scrape_permits_from_stock_dispatch(
                         
                     record_status = "COMPLETED" if is_completed else "PENDING"
                     if is_completed and not challan_date and transit_pass:
-                        import re
                         m_tp = re.match(r'^TP\d{4}(\d{2})(\d{2})(\d{2})', transit_pass)
                         if m_tp:
                             dd, mm, yy = m_tp.groups()
@@ -2056,7 +2190,7 @@ def scrape_permits_from_stock_dispatch(
                                 rec["Cost Source"] = "printindent"
                             results.append(rec)
                             new_indent_records.append(rec)
-                        if is_completed and completed_cache is not None and new_indent_records:
+                        if is_completed and completed_cache is not None and new_indent_records and is_form34_verified_indent(new_indent_records):
                             if indent_num: completed_cache[indent_num] = new_indent_records
                             if permit_num: completed_cache[permit_num] = new_indent_records
                     elif tot_cases > 0 or tot_bottles > 0:
@@ -2114,22 +2248,50 @@ def scrape_permits_from_stock_dispatch(
                             break
                         cols = current_rows[idx].find_elements(By.TAG_NAME, "td")
                         has_tp_retry = bool(item.get("transit_pass") and item["transit_pass"].upper().startswith("TP"))
-                        retry_col_idx = 2 if (status_filter == "Pass Issued" or has_tp_retry) else 1
-                        
-                        brand_lines, tot_cases, tot_bottles, modal_success = open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=retry_col_idx, permit_num=item.get("permit_num"))
-                        purge_all_modals(driver)
+                        is_completed_retry = (status_filter == "Pass Issued" or has_tp_retry)
+                        retry_col_idx = 2 if is_completed_retry else 1
+
+                        retry_veh = ""
+                        retry_lic = ""
+                        retry_ch_date = ""
+                        brand_lines, tot_cases, tot_bottles, modal_success = [], 0, 0, False
+
+                        if is_completed_retry:
+                            f34_r_lines, f34_r_c, f34_r_b, f34_r_veh, f34_r_date, f34_r_lic, f34_r_ok = [], 0, 0, "", "", "", False
+                            try:
+                                f34_r_lines, f34_r_c, f34_r_b, f34_r_veh, f34_r_date, f34_r_lic, f34_r_ok = open_and_parse_form34(
+                                    driver, wait, indent_num, cols,
+                                    permit_num=item.get("permit_num") or "",
+                                    transit_pass=item.get("transit_pass") or ""
+                                )
+                            except Exception:
+                                pass
+                            m_r_lines, m_r_c, m_r_b, m_r_ok = open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=retry_col_idx, permit_num=item.get("permit_num"))
+                            purge_all_modals(driver)
+                            if f34_r_ok and m_r_ok and m_r_c > 0:
+                                brand_lines = merge_brand_data(f34_r_lines, m_r_lines)
+                                tot_cases, tot_bottles = f34_r_c, f34_r_b
+                                retry_veh, retry_ch_date, retry_lic = f34_r_veh, f34_r_date, f34_r_lic
+                                modal_success = True
+                            elif f34_r_ok:
+                                brand_lines, tot_cases, tot_bottles = f34_r_lines, f34_r_c, f34_r_b
+                                retry_veh, retry_ch_date, retry_lic = f34_r_veh, f34_r_date, f34_r_lic
+                                modal_success = True
+                            elif m_r_ok and m_r_c > 0:
+                                brand_lines, tot_cases, tot_bottles = m_r_lines, m_r_c, m_r_b
+                                modal_success = True
+                        else:
+                            brand_lines, tot_cases, tot_bottles, modal_success = open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=retry_col_idx, permit_num=item.get("permit_num"))
+                            purge_all_modals(driver)
                         
                         calc_c = sum(b.get("Cases", 0) for b in brand_lines)
-                        if tot_cases > 0 and (tot_cases - calc_c) > 0.01:
+                        if not retry_veh and tot_cases > 0 and (tot_cases - calc_c) > 0.01:
                             brand_lines, tot_cases, tot_bottles = recheck_permit_from_portal(
                                 driver, wait, indent_num, cols, brand_lines, tot_cases, tot_bottles
                             )
                         
-                        has_tp_retry = bool(item.get("transit_pass") and item["transit_pass"].upper().startswith("TP"))
-                        record_status = "COMPLETED" if (status_filter == "Pass Issued" or has_tp_retry) else "PENDING"
-                        retry_ch_date = ""
-                        if record_status == "COMPLETED" and item.get("transit_pass"):
-                            import re
+                        record_status = "COMPLETED" if is_completed_retry else "PENDING"
+                        if record_status == "COMPLETED" and not retry_ch_date and item.get("transit_pass"):
                             m_tp = re.match(r'^TP\d{4}(\d{2})(\d{2})(\d{2})', item["transit_pass"])
                             if m_tp:
                                 dd, mm, yy = m_tp.groups()
@@ -2139,7 +2301,7 @@ def scrape_permits_from_stock_dispatch(
                                     pass
                         
                         if modal_success and brand_lines:
-                            print(f"   ✅ Successfully recovered modal for Indent: {indent_num} ({len(brand_lines)} brand lines)")
+                            print(f"   ✅ Successfully recovered {'Form-34' if retry_veh else 'modal'} for Indent: {indent_num} ({len(brand_lines)} brand lines)")
                             retry_items = []
                             for line in brand_lines:
                                 rec = {
@@ -2148,9 +2310,9 @@ def scrape_permits_from_stock_dispatch(
                                     "Indent Number": indent_num,
                                     "Permit Number": item["permit_num"],
                                     "Transit Pass": item["transit_pass"],
-                                    "Vehicle Number": "",
+                                    "Vehicle Number": retry_veh,
                                     "Challan Date": retry_ch_date,
-                                    "Licensee Name": "",
+                                    "Licensee Name": retry_lic,
                                     "Retailer Name": item["retailer_name"],
                                     "Retailer Code": item["retailer_code"],
                                     "Status": record_status,
@@ -2168,7 +2330,7 @@ def scrape_permits_from_stock_dispatch(
                                 }
                                 results.append(rec)
                                 retry_items.append(rec)
-                            if is_completed and completed_cache is not None and retry_items:
+                            if is_completed_retry and completed_cache is not None and retry_items and is_form34_verified_indent(retry_items):
                                 if indent_num: completed_cache[indent_num] = retry_items
                                 if item.get("permit_num"): completed_cache[item["permit_num"]] = retry_items
                         elif modal_success and (tot_cases > 0 or tot_bottles > 0):
@@ -2328,7 +2490,7 @@ def run_scraper_for_credentials(
     total_extraction_errors = 0
     harvested_indents = set()
     
-    max_attempts = 2
+    max_attempts = 3
     for attempt in range(1, max_attempts + 1):
         if attempt > 1:
             print(f"\n🔄 Retrying {bond_type} with a freshly rotated proxy (attempt {attempt}/{max_attempts})...")
@@ -2608,15 +2770,18 @@ def main():
         except Exception as e_read:
             print(f"⚠️ Could not read existing backup {existing_target_path}: {e_read}")
             
-    # Protect against partial wipeouts:
-    # Intelligently preserve verified completed dispatches from earlier backups.
-    # If any indent in existing_completed is degraded (fewer cases) or suffered extraction errors in current run,
-    # or was omitted due to lookback/pagination, restore the verified lines from earlier backup.
+    # Protect against partial wipeouts while allowing verified Form-34 scrapes to self-heal
+    # previously unverified modal-fallback / cloned / BL-corrupted indents (even when true cases < cloned cases).
+    existing_by_indent = {}
     existing_indent_cases = {}
     for ex in existing_completed:
         iid = get_unique_indent_id(ex)
+        existing_by_indent.setdefault(iid, []).append(ex)
         existing_indent_cases[iid] = existing_indent_cases.get(iid, 0.0) + float(ex.get("Cases") or 0)
 
+    existing_corrupted_indents = detect_corrupted_indents(existing_by_indent)
+
+    current_by_indent = {}
     current_indent_cases = {}
     current_indent_has_valid_skus = set()
     for c in all_completed:
@@ -2624,14 +2789,30 @@ def main():
         is_err = bool(c.get("extraction_error")) or (pname in ["EXTRACTION_FAILED", "UNKNOWN"]) or (not pname and float(c.get("Cases") or 0) == 0 and int(c.get("Bottles") or 0) == 0 and float(c.get("Total MRP") or 0) == 0)
         if not is_err:
             iid = get_unique_indent_id(c)
+            current_by_indent.setdefault(iid, []).append(c)
             current_indent_cases[iid] = current_indent_cases.get(iid, 0.0) + float(c.get("Cases") or 0)
             if float(c.get("Cases") or 0) > 0 or int(c.get("Bottles") or 0) > 0 or float(c.get("Total MRP") or 0) > 0:
                 current_indent_has_valid_skus.add(iid)
 
+    incoming_verified_indents = {
+        iid for iid, items in current_by_indent.items()
+        if is_form34_verified_indent(items) and not has_bl_quantity_mismatch(items)
+    }
+
+    healed_indents = existing_corrupted_indents.intersection(incoming_verified_indents)
+    if healed_indents:
+        print(f"🩺 Self-healing {len(healed_indents)} previously unverified/corrupted indent(s) with verified Form-34 data.")
+
     degraded_or_missing_indents = set()
     for iid, ex_c in existing_indent_cases.items():
+        if iid in healed_indents:
+            # Verified Form-34 supersedes corrupted/cloned backup even when true cases < inflated clone cases
+            continue
         inc_c = current_indent_cases.get(iid, 0.0)
         if iid not in current_indent_has_valid_skus or inc_c < (ex_c - 0.01):
+            degraded_or_missing_indents.add(iid)
+        elif iid not in existing_corrupted_indents and iid not in incoming_verified_indents:
+            # Never downgrade an already Form-34-verified indent to an unverified modal-only scrape
             degraded_or_missing_indents.add(iid)
 
     # Prune any failed/degraded placeholder lines from all_completed
@@ -2649,6 +2830,9 @@ def main():
     preserved_completed = []
     for ex_item in existing_completed:
         ex_iid = get_unique_indent_id(ex_item)
+        if ex_iid in healed_indents:
+            # Drop old corrupted SKU rows completely for healed indents
+            continue
         ex_key = get_unique_permit_key(ex_item)
         if ex_iid in degraded_or_missing_indents or ex_key not in current_completed_keys:
             if ex_key not in current_completed_keys:
@@ -2728,17 +2912,40 @@ def main():
                         p_data = json.load(pf) or []
                 except Exception:
                     p_data = []
-            p_keys = {get_unique_permit_key(it) for it in p_data}
-            p_completed_iids = {get_unique_indent_id(it) for it in p_recs}
-            # Filter out any stale pending entries for indents that are now completed!
-            p_data = [it for it in p_data if not (str(it.get("Status", "")).upper() == "PENDING" and get_unique_indent_id(it) in p_completed_iids)]
-            p_updated = False
+            p_existing_by_iid = {}
+            for it in p_data:
+                if str(it.get("Status", "")).upper() == "COMPLETED":
+                    p_existing_by_iid.setdefault(get_unique_indent_id(it), []).append(it)
+            p_corrupted_iids = detect_corrupted_indents(p_existing_by_iid)
+
+            p_incoming_by_iid = {}
             for nr in p_recs:
+                p_incoming_by_iid.setdefault(get_unique_indent_id(nr), []).append(nr)
+            p_healed_iids = {
+                iid for iid, items in p_incoming_by_iid.items()
+                if iid in p_corrupted_iids and is_form34_verified_indent(items) and not has_bl_quantity_mismatch(items)
+            }
+
+            p_completed_iids = {get_unique_indent_id(it) for it in p_recs}
+            # Filter out stale pending entries for completed indents AND old corrupted rows for healed indents
+            before_len = len(p_data)
+            p_data = [
+                it for it in p_data
+                if not (
+                    (str(it.get("Status", "")).upper() == "PENDING" and get_unique_indent_id(it) in p_completed_iids)
+                    or (str(it.get("Status", "")).upper() == "COMPLETED" and get_unique_indent_id(it) in p_healed_iids)
+                )
+            ]
+            p_keys = {get_unique_permit_key(it) for it in p_data}
+            p_updated = (len(p_data) != before_len)
+            for nr in p_recs:
+                nr_iid = get_unique_indent_id(nr)
                 nr_key = get_unique_permit_key(nr)
-                if nr_key not in p_keys:
-                    p_data.append(nr)
-                    p_keys.add(nr_key)
-                    p_updated = True
+                if nr_iid in p_healed_iids or nr_key not in p_keys:
+                    if nr_key not in p_keys:
+                        p_data.append(nr)
+                        p_keys.add(nr_key)
+                        p_updated = True
             if p_updated:
                 from reconciler import clean_permit_records
                 cleaned_p = clean_permit_records(p_data, config_dir=backup_dir)

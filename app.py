@@ -39,7 +39,10 @@ from reconciler import (
     get_record_effective_date_key,
     normalize_brand_key,
     normalize_size,
-    build_historical_sku_rates
+    build_historical_sku_rates,
+    is_form34_verified_indent,
+    has_bl_quantity_mismatch,
+    detect_corrupted_indents,
 )
 import automation_utils
 import auth
@@ -2339,24 +2342,24 @@ def _compute_movement_analytics_sync(
             if cat in cat_permits_sets:
                 cat_permits_sets[cat].add(p_id)
 
-        # Update daily series
+        # Update daily series (accumulate at full float precision; round once after loop)
         if eff_k in daily_series_map:
             ds = daily_series_map[eff_k]
-            ds["cases"] = round(ds["cases"] + tot_eq, 2)
-            ds["cases_only"] = round(ds["cases_only"] + c, 2)
+            ds["cases"] += tot_eq
+            ds["cases_only"] += c
             ds["bottles_only"] += b
-            ds["mrp"] = round(ds["mrp"] + mrp_val, 2)
+            ds["mrp"] += mrp_val
             ds["permits_count"] += 1
             ds["is_closed"] = False
             if cat == "BEER":
-                ds["beer_cases"] = round(ds["beer_cases"] + tot_eq, 2)
-                ds["beer_mrp"] = round(ds["beer_mrp"] + mrp_val, 2)
+                ds["beer_cases"] += tot_eq
+                ds["beer_mrp"] += mrp_val
             elif cat == "CS":
-                ds["cs_cases"] = round(ds["cs_cases"] + tot_eq, 2)
-                ds["cs_mrp"] = round(ds["cs_mrp"] + mrp_val, 2)
+                ds["cs_cases"] += tot_eq
+                ds["cs_mrp"] += mrp_val
             else:
-                ds["imfl_cases"] = round(ds["imfl_cases"] + tot_eq, 2)
-                ds["imfl_mrp"] = round(ds["imfl_mrp"] + mrp_val, 2)
+                ds["imfl_cases"] += tot_eq
+                ds["imfl_mrp"] += mrp_val
 
         # Update category breakdown
         if cat in cat_breakdown:
@@ -2661,6 +2664,17 @@ def _compute_movement_analytics_sync(
 
     # 8. Compute active days and daily velocity
     daily_series = sorted(daily_series_map.values(), key=lambda d: d["date_key"])
+    for d in daily_series:
+        d["cases"] = round(d["cases"], 2)
+        d["cases_only"] = round(d["cases_only"], 2)
+        d["mrp"] = round(d["mrp"], 2)
+        d["beer_cases"] = round(d["beer_cases"], 2)
+        d["beer_mrp"] = round(d["beer_mrp"], 2)
+        d["imfl_cases"] = round(d["imfl_cases"], 2)
+        d["imfl_mrp"] = round(d["imfl_mrp"], 2)
+        d["cs_cases"] = round(d["cs_cases"], 2)
+        d["cs_mrp"] = round(d["cs_mrp"], 2)
+
     active_days_count = sum(1 for d in daily_series if not d["is_closed"])
     effective_days = max(1, active_days_count)
 
@@ -3256,12 +3270,18 @@ async def upload_results(request: Request):
             JOB_MANAGER.mark_completed(success=False, error=err_msg)
             return JSONResponse(status_code=422, content={"status": "error", "error": err_msg})
 
-        # Guard against degraded completed indents (e.g., partial modal extraction with fewer cases than already saved, or dropped indents)
+        # Guard against degraded completed indents while allowing verified Form-34 scrapes
+        # to self-heal previously unverified modal-fallback / cloned / BL-corrupted indents.
+        existing_by_indent = {}
         existing_indent_cases = {}
         for it in existing_completed:
             iid = get_unique_indent_id(it)
+            existing_by_indent.setdefault(iid, []).append(it)
             existing_indent_cases[iid] = existing_indent_cases.get(iid, 0.0) + float(it.get("Cases") or 0)
 
+        existing_corrupted_indents = detect_corrupted_indents(existing_by_indent)
+
+        incoming_by_indent = {}
         incoming_indent_cases = {}
         incoming_indent_has_valid_skus = set()
         for it in records:
@@ -3269,14 +3289,25 @@ async def upload_results(request: Request):
             is_err = bool(it.get("extraction_error")) or (pname in ["EXTRACTION_FAILED", "UNKNOWN"]) or (not pname and float(it.get("Cases") or 0) == 0 and int(it.get("Bottles") or 0) == 0 and float(it.get("Total MRP") or 0) == 0)
             if str(it.get("Status", "")).upper() == "COMPLETED" and not is_err:
                 iid = get_unique_indent_id(it)
+                incoming_by_indent.setdefault(iid, []).append(it)
                 incoming_indent_cases[iid] = incoming_indent_cases.get(iid, 0.0) + float(it.get("Cases") or 0)
                 if float(it.get("Cases") or 0) > 0 or int(it.get("Bottles") or 0) > 0 or float(it.get("Total MRP") or 0) > 0:
                     incoming_indent_has_valid_skus.add(iid)
 
+        incoming_verified_indents = {
+            iid for iid, items in incoming_by_indent.items()
+            if is_form34_verified_indent(items) and not has_bl_quantity_mismatch(items)
+        }
+        healed_indents = existing_corrupted_indents.intersection(incoming_verified_indents)
+
         degraded_or_missing_indents = set()
         for iid, ex_c in existing_indent_cases.items():
+            if iid in healed_indents:
+                continue
             inc_c = incoming_indent_cases.get(iid, 0.0)
             if iid not in incoming_indent_has_valid_skus or inc_c < (ex_c - 0.01):
+                degraded_or_missing_indents.add(iid)
+            elif iid not in existing_corrupted_indents and iid not in incoming_verified_indents:
                 degraded_or_missing_indents.add(iid)
 
         protected_records = [
@@ -3300,6 +3331,8 @@ async def upload_results(request: Request):
         for ex in existing_completed:
             ex_bond = str(ex.get("Bond Type", "")).upper()
             ex_iid = get_unique_indent_id(ex)
+            if ex_iid in healed_indents:
+                continue
             ex_key = get_unique_permit_key(ex)
             # Preserve existing completed if bond failed/missing, indent missing, or indent was degraded
             if ex_bond in failed_bonds or ex_bond not in incoming_completed_bonds or ex_iid not in incoming_completed_indents or ex_iid in degraded_or_missing_indents:
