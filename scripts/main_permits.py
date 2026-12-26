@@ -195,30 +195,19 @@ def get_next_page_button(driver):
     return None
 
 def purge_all_modals(driver):
-    """Safely closes, hides, and clears stale modal body content without destroying container elements."""
+    """Safely closes, hides, and resets all modal and dialog elements in DOM without destroying container elements."""
     try:
         driver.execute_script("""
             if (window.$ && $.fn && $.fn.modal) {
                 try { $('.modal').modal('hide'); } catch(e) {}
             }
-            // Safely reset modal display and purge stale retailer SKU tables inside hidden modals
-            // without touching the main dashboard table (#my-table-sorter) or container elements.
+            // Safely reset modal visibility without removing inner AJAX target containers
             document.querySelectorAll('.modal, [class*="popup"], [role="dialog"], [id*="modal"], [id*="popup"]').forEach(el => {
                 try {
                     if (el.querySelector('#my-table-sorter')) return;
                     el.classList.remove('in', 'show');
                     el.style.removeProperty('display');
                     el.setAttribute('aria-hidden', 'true');
-                    el.querySelectorAll('.modal-body, .popup-body').forEach(b => {
-                        if (!b.querySelector('#my-table-sorter')) {
-                            b.innerHTML = '';
-                        }
-                    });
-                    el.querySelectorAll('table').forEach(t => {
-                        if (t.id !== 'my-table-sorter' && !t.classList.contains('dataTable')) {
-                            t.innerHTML = '';
-                        }
-                    });
                 } catch(e) {}
             });
             // Clean up dark overlay backdrops
@@ -228,17 +217,33 @@ def purge_all_modals(driver):
             document.body.classList.remove('modal-open');
             document.body.style.removeProperty('padding-right');
         """)
-        time.sleep(0.3)
+        time.sleep(0.25)
     except: pass
 
-def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=None, permit_num=None):
+def _snapshot_modal_texts(driver):
+    """Captures normalized innerText of existing modal containers prior to clicking a new row."""
+    snaps = set()
+    try:
+        for m in driver.find_elements(By.XPATH, "//div[contains(@class, 'modal') or contains(@class, 'popup') or @role='dialog']"):
+            try:
+                t = (m.get_attribute("innerText") or "").strip()
+                if t:
+                    snaps.add(t)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return snaps
+
+def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=None, permit_num=None, max_attempts=2, wait_timeout_sec=10.0):
     """
-    Purges old modals, clicks target column link (e.g. Col 1 for Indent or Col 2 for Transport Permit),
-    waits for modal STRICTLY matching indent_num or permit_num (never accepting stale DOM from another indent),
+    Purges old modals, snapshots prior DOM text, clicks target column link (e.g. Col 1 for Indent or Col 2 for Transport Permit),
+    waits for modal matching indent_num/permit_num (or freshly updated modal DOM that never displays another indent's ID),
     and extracts individual brand lines AND official bottom 'Total' row.
     Returns: (brand_lines, tot_cases, tot_bottles, success_bool)
     """
     purge_all_modals(driver)
+    prev_modal_texts = _snapshot_modal_texts(driver)
     
     # Build candidate column indices with target first, then standard alternatives
     candidate_indices = []
@@ -269,57 +274,71 @@ def open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=N
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", link_elem)
     except: pass
 
-    m_ind_num = re.search(r'\d{5,}', indent_num) if indent_num else None
-    m_pmt_num = re.search(r'\d{5,}', permit_num) if permit_num else None
-    has_identity_constraint = bool((indent_num and indent_num.strip()) or (permit_num and permit_num.strip()))
+    ind_clean = str(indent_num or "").strip().upper()
+    pmt_clean = str(permit_num or "").strip().upper()
+    m_ind_num = re.search(r'\d{5,}', ind_clean) if ind_clean else None
+    m_pmt_num = re.search(r'\d{5,}', pmt_clean) if pmt_clean else None
+    wait_steps = max(4, int(wait_timeout_sec / 0.4))
     
     modal_container = None
-    for attempt in range(4):
+    for attempt in range(max_attempts):
         try:
             driver.execute_script("arguments[0].click();", link_elem)
-            time.sleep(1.0 + (attempt * 0.5))
+            time.sleep(0.8 + (attempt * 0.4))
             
-            for wait_step in range(22):
+            for wait_step in range(wait_steps):
                 all_modals = driver.find_elements(By.XPATH, "//div[contains(@class, 'modal') and (contains(@class, 'in') or contains(@class, 'show') or contains(@style, 'block') or contains(@style, 'display: block'))]")
                 if not all_modals:
                     all_modals = [m for m in driver.find_elements(By.XPATH, "//div[contains(@class, 'modal') or contains(@class, 'popup') or @role='dialog']") if m.is_displayed()]
                     
                 for m in reversed(all_modals):
                     try:
-                        txt = m.get_attribute("innerText") or ""
-                        # STRICT identity verification: when indent_num or permit_num is known,
-                        # NEVER accept an arbitrary displayed modal without matching its ID.
-                        if has_identity_constraint:
-                            matched_id = False
-                            if indent_num and indent_num in txt:
-                                matched_id = True
-                            elif permit_num and permit_num in txt:
-                                matched_id = True
-                            elif m_ind_num and m_ind_num.group(0) in txt:
-                                matched_id = True
-                            elif m_pmt_num and m_pmt_num.group(0) in txt:
-                                matched_id = True
-                            if matched_id:
-                                # Ensure the product table has also rendered inside the modal
-                                m_tables = m.find_elements(By.XPATH, ".//table")
-                                if m_tables and len(m_tables[0].find_elements(By.XPATH, ".//tr")) > 0:
-                                    modal_container = m
-                                    break
-                        else:
-                            # Only allowed when caller did not provide indent_num or permit_num
+                        txt = (m.get_attribute("innerText") or "").strip()
+                        if not txt:
+                            continue
+                        txt_up = txt.upper()
+
+                        # Check 1: Explicit positive ID match (strongest signal)
+                        matched_id = False
+                        if ind_clean and ind_clean in txt_up:
+                            matched_id = True
+                        elif pmt_clean and pmt_clean in txt_up:
+                            matched_id = True
+                        elif m_ind_num and m_ind_num.group(0) in txt_up:
+                            matched_id = True
+                        elif m_pmt_num and m_pmt_num.group(0) in txt_up:
+                            matched_id = True
+
+                        if matched_id:
                             m_tables = m.find_elements(By.XPATH, ".//table")
-                            if m_tables:
-                                t_txt = (m_tables[0].get_attribute("innerText") or "").lower()
-                                if any(k in t_txt for k in ["brand", "product", "item", "cases", "bottles", "category"]):
-                                    modal_container = m
-                                    break
+                            if m_tables and len(m_tables[0].find_elements(By.XPATH, ".//tr")) > 0:
+                                modal_container = m
+                                break
+
+                        # Check 2: Hard-reject any modal explicitly showing a DIFFERENT IND.../PER... ID (stale DOM)
+                        found_ids = set(re.findall(r'\b(?:IND[A-Z0-9]{8,}|PER\d{10,})\b', txt_up))
+                        if found_ids:
+                            # Modal has explicit IDs, and none matched Check 1 -> stale modal from another retailer!
+                            continue
+
+                        # Check 3: If portal modal omits IND/PER header, ONLY accept if content genuinely changed
+                        # from pre-click snapshot AND contains a rendered product table.
+                        if txt in prev_modal_texts:
+                            continue
+
+                        m_tables = m.find_elements(By.XPATH, ".//table")
+                        if m_tables:
+                            t_txt = (m_tables[0].get_attribute("innerText") or "").lower()
+                            if any(k in t_txt for k in ["brand", "product", "item", "cases", "bottles", "category"]):
+                                modal_container = m
+                                break
                     except: pass
                 if modal_container: break
-                time.sleep(0.5)
+                time.sleep(0.4)
                 
             if modal_container: break
             purge_all_modals(driver)
-            time.sleep(0.5)
+            time.sleep(0.4)
         except Exception as e:
             err_low = str(e).lower()
             if "too many requests" in err_low or "unexpected alert" in err_low:
@@ -2022,9 +2041,14 @@ def scrape_permits_from_stock_dispatch(
                             print(f"   ℹ️ Form-34 error for {indent_num}: {e_f34}")
                             
                         # Primary cross-verification: Transport Permit modal (Col 2) for approved quantities & MRP
+                        # When Form-34 already succeeded, keep Col 2 wait brief (MRP enrichment only, backfilled otherwise).
                         modal_lines, m_cases, m_bottles, modal_ok = [], 0, 0, False
                         try:
-                            modal_lines, m_cases, m_bottles, modal_ok = open_and_parse_strict_modal(driver, wait, indent_num, cols, target_col_idx=2, permit_num=permit_num)
+                            modal_lines, m_cases, m_bottles, modal_ok = open_and_parse_strict_modal(
+                                driver, wait, indent_num, cols, target_col_idx=2, permit_num=permit_num,
+                                max_attempts=(1 if f34_ok else 2),
+                                wait_timeout_sec=(6.0 if f34_ok else 10.0),
+                            )
                             purge_all_modals(driver)
                         except Exception as e_modal:
                             purge_all_modals(driver)

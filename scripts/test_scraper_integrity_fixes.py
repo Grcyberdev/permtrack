@@ -141,6 +141,41 @@ class TestScraperIntegrityFixes(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(c, 0)
 
+    def test_strict_modal_rejects_unchanged_headerless_stale_dom(self):
+        """
+        Bug 3: Even if a modal omits IND/PER headers, open_and_parse_strict_modal must reject
+        unchanged pre-click DOM text so Retailer B never inherits Retailer A's table.
+        """
+        stale_table = _FakeElement(text="Brand Name | Size | Cases | Bottles\nOLD MONK | 750 | 150 | 0")
+        stale_modal = _FakeElement(
+            text="Brand Name | Cases\nOLD MONK | 150",
+            displayed=True,
+            children_by_xpath={"table": [stale_table]},
+        )
+
+        col_btn = _FakeElement(text="PER202600002")
+        col2 = _FakeElement(children_by_xpath={"a": [col_btn]})
+        cols = [_FakeElement(), _FakeElement(), col2]
+
+        fake_driver = MagicMock()
+        fake_driver.find_elements.return_value = [stale_modal]
+
+        with patch.object(main_permits.time, "sleep", return_value=None):
+            lines, c, b, ok = main_permits.open_and_parse_strict_modal(
+                fake_driver,
+                wait=None,
+                indent_num="IND2026DEPOLD309780556",
+                cols=cols,
+                target_col_idx=2,
+                permit_num="PER2026DEPOLD309780556",
+                max_attempts=1,
+                wait_timeout_sec=2.0,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(lines, [])
+        self.assertEqual(c, 0)
+
     def test_form34_verification_and_corruption_detection(self):
         """Bug 4: Unverified modal fallbacks and BL-corrupted rows must be flagged as corrupted."""
         verified_indent = [
