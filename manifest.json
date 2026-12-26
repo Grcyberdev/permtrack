@@ -1,0 +1,69 @@
+{
+  "file_count": 12,
+  "files": {
+    "backup_permits_20261217_000000.json": {
+      "mtime": 1798284726.632,
+      "sha256": "4cc5373d04ab622d3ed50efc3721677bf929ac8b6630f765db7485793a9c936f",
+      "size": 1058805
+    },
+    "backup_permits_20261218_000000.json": {
+      "mtime": 1798284726.633,
+      "sha256": "8448dc5d76f682d43a0bb9ed5efa542e8a75d42f1475dbd9ae6812e55d51f2fc",
+      "size": 1471100
+    },
+    "backup_permits_20261219_000000.json": {
+      "mtime": 1798284726.633,
+      "sha256": "20f91a6ef46565809d6759bb3536ad75c612973313091d560efa7a3a8c9c40fd",
+      "size": 2716435
+    },
+    "backup_permits_20261220_000000.json": {
+      "mtime": 1798284726.634,
+      "sha256": "85e8375a0d6174d2aee25fa8fe5a6ce1ed4ace14149ef6761972a9ab64cfc63f",
+      "size": 267766
+    },
+    "backup_permits_20261221_000000.json": {
+      "mtime": 1798284726.634,
+      "sha256": "67933f7d64c314134a436fa3801d224ddb612c15d8ab827db3d8718ce57006d8",
+      "size": 3475796
+    },
+    "backup_permits_20261222_000000.json": {
+      "mtime": 1798284726.635,
+      "sha256": "7cbca8f000c49475df8ef54819606d789471005cec01ee4180ef76aef55209d7",
+      "size": 3022141
+    },
+    "backup_permits_20261223_000000.json": {
+      "mtime": 1798284726.635,
+      "sha256": "189edc3a8b93825c19361b6e5a6509196ea05daaade93407f40c851e8eb167a9",
+      "size": 2337247
+    },
+    "backup_permits_20261224_000000.json": {
+      "mtime": 1798284726.636,
+      "sha256": "a538eca4777d97626fee81c00c2aa9b01479a90d1cc63ee2c2830c453e82e803",
+      "size": 2489215
+    },
+    "backup_permits_20261225_000000.json": {
+      "mtime": 1798284726.636,
+      "sha256": "eaf2a6bcc24078ae8d465063def6c54932537526294408fce1ff6bb5b2abb4de",
+      "size": 2138437
+    },
+    "backup_permits_20261226_000000.json": {
+      "mtime": 1798284726.637,
+      "sha256": "e8483f1c53869f62066d536248d00ed87d5b9009695d9a6336539c63c3c35c67",
+      "size": 1760599
+    },
+    "backup_permits_latest.json": {
+      "mtime": 1798284726.638,
+      "sha256": "83588bf857fc3b3e6f1492bea2265e4b2fb0474ae1e29ac8f238e1f7947bd52d",
+      "size": 45922
+    },
+    "sku_cost_catalog.json": {
+      "mtime": 1798284726.639,
+      "sha256": "4b079cad07245a2c9cc199ce9d8692d8725a359440f11ed6f2723a35bd457b5c",
+      "size": 841397
+    }
+  },
+  "schema_version": 1,
+  "updated_at_display": "26 Dec, 05:02 PM",
+  "updated_at_iso": "2026-12-26T17:02:06+05:30",
+  "updated_at_ts": 1798284726.639
+}
