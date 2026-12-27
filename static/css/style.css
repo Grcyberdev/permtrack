@@ -9121,3 +9121,88 @@ dialog.native-modal-dialog::backdrop {
     max-width: 145px;
   }
 }
+
+/* ==========================================================================
+   MOBILE TOUCH RESPONSIVENESS, SMOOTHNESS & COLD-WAKE POLISH
+   ========================================================================== */
+:where(button, a, select, input, .nav-tab-btn, .mobile-nav-item, .chip-btn, .horizon-pill, .action-btn, .stepper-btn, .trucks-tab-btn) {
+  touch-action: manipulation;
+}
+
+.action-btn,
+.chip-btn,
+.horizon-pill,
+.stepper-btn,
+.trucks-tab-btn,
+.nav-tab-btn {
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 110ms ease-out;
+}
+
+.action-btn:active:not(:disabled),
+.chip-btn:active,
+.horizon-pill:active,
+.stepper-btn:active:not(:disabled),
+.trucks-tab-btn:active {
+  transform: scale(0.97);
+}
+
+.category-chips,
+.trucks-filter-tabs,
+.sub-nav-pills {
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity;
+}
+
+.category-chips > *,
+.trucks-filter-tabs > *,
+.sub-nav-pills > * {
+  scroll-snap-align: start;
+}
+
+/* Calm waking-from-standby indicator in top bar */
+.btn-sync.is-waking {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--accent-amber);
+}
+
+.btn-sync.is-waking .sync-dot {
+  background: var(--accent-amber);
+  box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.6);
+  animation: wakingPulse 1.4s ease-out infinite;
+}
+
+@keyframes wakingPulse {
+  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55); }
+  70% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+}
+
+@media (max-width: 768px) {
+  html {
+    scroll-padding-bottom: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom, 0px) + 1rem);
+  }
+}
+
+@media (pointer: coarse) {
+  .stepper-btn,
+  .theme-toggle-btn,
+  .drawer-close-btn,
+  .modal-close-btn {
+    min-width: 38px;
+    min-height: 38px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .action-btn:active:not(:disabled),
+  .chip-btn:active,
+  .horizon-pill:active,
+  .stepper-btn:active:not(:disabled),
+  .trucks-tab-btn:active {
+    transform: none;
+  }
+  .btn-sync.is-waking .sync-dot {
+    animation: none;
+  }
+}

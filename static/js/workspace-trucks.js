@@ -521,23 +521,39 @@ const WorkspaceTrucks = {
     if (!container) return;
 
     if (!AppState.trucksData) {
-      container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
-        ? AppComponents.renderSkeleton('trucks')
-        : `<div style="text-align:center;padding:4rem;color:var(--text-muted);">Loading Live Yard…</div>`;
-      if (AppState.isLoadingTrucks) return;
-      try {
-        await AppAPI.fetchTruckEndorsements();
-        this.render();
-      } catch (err) {
-        container.innerHTML = `
-          <div class="surface-panel" style="text-align:center;padding:3rem 1.5rem;max-width:480px;margin:1.5rem auto;">
-            <div style="font-weight:700;font-size:1.05rem;color:var(--text-primary);margin-bottom:0.4rem;">Unable to Connect to Yard Sheets</div>
-            <div style="font-size:0.84rem;color:var(--text-muted);margin-bottom:1.25rem;">${AppUtils.escapeHtml(err.message || 'Connection failed')}</div>
-            <button type="button" class="action-btn" onclick="WorkspaceTrucks.render()" style="margin:0 auto;background:var(--accent-amber);color:#090B10;font-weight:700;border:none;">Retry Connection</button>
-          </div>
-        `;
+      // Instant-paint from localStorage warm snapshot on mobile while fetching fresh Sheets data silently
+      const warmTrucks = (typeof AppAPI !== 'undefined' && AppAPI.loadTrucksSnapshot) ? AppAPI.loadTrucksSnapshot() : null;
+      if (warmTrucks && Array.isArray(warmTrucks.trucks) && warmTrucks.trucks.length > 0) {
+        AppState.trucksData = warmTrucks;
+        if (!AppState.isLoadingTrucks) {
+          AppAPI.fetchTruckEndorsements(false)
+            .then(() => { if (AppState.activeWorkspace === 'trucks') this.render(); })
+            .catch(() => {});
+        }
+      } else {
+        container.innerHTML = (typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton)
+          ? AppComponents.renderSkeleton('trucks')
+          : `<div style="text-align:center;padding:4rem;color:var(--text-muted);">Loading Live Yard…</div>`;
+        if (AppState.isLoadingTrucks) return;
+        try {
+          await AppAPI.fetchTruckEndorsements();
+          this.render();
+        } catch (err) {
+          container.innerHTML = `
+            <div class="surface-panel" style="text-align:center;padding:3rem 1.5rem;max-width:480px;margin:1.5rem auto;">
+              <div style="font-weight:700;font-size:1.05rem;color:var(--text-primary);margin-bottom:0.4rem;">Unable to Connect to Yard Sheets</div>
+              <div style="font-size:0.84rem;color:var(--text-muted);margin-bottom:1.25rem;">${AppUtils.escapeHtml(err.message || 'Connection failed')}</div>
+              <button type="button" class="action-btn" onclick="WorkspaceTrucks.render()" style="margin:0 auto;background:var(--accent-amber);color:#090B10;font-weight:700;border:none;">Retry Connection</button>
+            </div>
+          `;
+        }
+        return;
       }
-      return;
+    } else if (AppState.trucksData._isWarmSnapshot && !AppState.isLoadingTrucks) {
+      // Refresh warm snapshot in background if it was pre-populated at cold boot
+      AppAPI.fetchTruckEndorsements(false)
+        .then(() => { if (AppState.activeWorkspace === 'trucks') this.render(); })
+        .catch(() => {});
     }
 
     const data = AppState.trucksData || { kpis: {}, trucks: [] };

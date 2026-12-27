@@ -11,10 +11,51 @@
   let isSyncModalOpen = false;
   let isScraperJobActive = false;
   let authRetryTimer = null;
+  let lastHiddenAt = 0;
+  let lastFreshDataAt = 0;
+  let isCurrentlyWaking = false;
+
+  window._setServerWakeState = function(waking, attemptNum = 0) {
+    isCurrentlyWaking = Boolean(waking);
+    const ind = document.getElementById('sync-status-indicator');
+    const syncBtn = document.getElementById('sync-console-btn');
+    const bar = document.getElementById('top-loading-bar');
+    if (waking) {
+      if (ind) ind.innerText = attemptNum > 1 ? 'Waking…' : 'Connecting…';
+      if (syncBtn) {
+        syncBtn.classList.add('is-waking');
+        syncBtn.title = 'Waking cloud server from standby — connecting automatically';
+      }
+      if (bar) bar.classList.add('active');
+    } else {
+      if (syncBtn) syncBtn.classList.remove('is-waking');
+      if (ind && (ind.innerText === 'Waking…' || ind.innerText === 'Connecting…')) {
+        ind.innerText = AppState.isAuthenticated ? 'Live' : 'Ready';
+      }
+    }
+  };
+
+  function registerAppServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+    });
+  }
 
   async function bootAuthenticatedSession(hasWarmPaint = false) {
     clearTimeout(authRetryTimer);
     authRetryTimer = null;
+
+    // Show calm skeleton instead of an error/retry card while server wakes on cold boot
+    if (!hasWarmPaint && !AppState.movementData) {
+      const ws = AppState.activeWorkspace || 'pulse';
+      const contentEl = document.getElementById(`workspace-${ws}-content`);
+      if (contentEl && typeof AppComponents !== 'undefined' && AppComponents.renderSkeleton) {
+        const skelType = ws === 'pulse' ? 'pulse' : (ws === 'trucks' ? 'trucks' : 'table');
+        contentEl.innerHTML = AppComponents.renderSkeleton(skelType);
+      }
+    }
+
     const authState = await checkInitialAuth();
 
     if (authState === 'authed') {
@@ -31,34 +72,28 @@
       return;
     }
 
-    // Transient Fly.io cold-wake / momentary network blip: never kick a logged-in user to login
-    const ind = document.getElementById('sync-status-indicator');
-    if (ind) ind.innerText = 'Waking...';
+    // Only reached if all ~35-40s of resilient retries failed (e.g. phone temporarily offline)
+    window._setServerWakeState(true, 2);
     if (!hasWarmPaint && !AppState.movementData) {
       const ws = AppState.activeWorkspace || 'pulse';
       const contentEl = document.getElementById(`workspace-${ws}-content`);
       if (contentEl) {
         contentEl.innerHTML = `
-          <div class="surface-panel" style="text-align:center;padding:3.5rem 1.5rem;color:var(--text-muted);max-width:480px;margin:2rem auto;">
+          <div class="surface-panel" style="text-align:center;padding:3rem 1.5rem;color:var(--text-muted);max-width:460px;margin:2rem auto;">
             <div class="empty-state-icon" style="margin:0 auto 0.85rem auto;color:var(--accent-amber);border-color:rgba(245,158,11,0.3);background:var(--accent-amber-glow);">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
             </div>
-            <div style="font-weight:700;font-size:1.05rem;color:var(--text-primary);margin-bottom:0.45rem;">Waking Up Excise Terminal</div>
-            <div style="font-size:0.84rem;line-height:1.5;margin-bottom:1.25rem;">
-              The cloud server is starting from standby. Retrying automatically…
+            <div style="font-weight:700;font-size:1.05rem;color:var(--text-primary);margin-bottom:0.4rem;">Still Connecting to Server</div>
+            <div style="font-size:0.84rem;line-height:1.5;">
+              Your connection appears offline or the server is taking longer than usual. Reconnecting automatically…
             </div>
-            <button type="button" class="action-btn" onclick="window.retryInitialBoot()" style="margin:0 auto;padding:8px 18px;font-weight:700;background:var(--accent-amber);color:#090B10;border:none;cursor:pointer;">
-              <span>Retry Now</span>
-            </button>
           </div>
         `;
       }
-    } else {
-      AppUtils.showToast('Server waking from standby — reconnecting automatically…', 'info');
     }
     authRetryTimer = setTimeout(() => {
       bootAuthenticatedSession(Boolean(AppState.movementData));
-    }, 2500);
+    }, 3000);
   }
 
   window.retryInitialBoot = function() {
@@ -66,6 +101,9 @@
   };
 
   window.addEventListener('DOMContentLoaded', async () => {
+    // 0. Register lightweight App-Shell Service Worker for instant mobile opens
+    registerAppServiceWorker();
+
     // 1. Initialize Theme
     initTheme();
 
@@ -77,12 +115,12 @@
     syncWorkspaceTabs();
     syncCategoryFilterChips();
 
-    // 4. Instant-paint from sessionStorage warm snapshot (<50ms) while auth + live data verify in background
+    // 4. Instant-paint from persistent localStorage warm snapshot (<30ms) while auth + live data verify in background
     let hasWarmPaint = false;
     const warm = (typeof AppAPI !== 'undefined' && AppAPI.loadWarmSnapshot)
       ? AppAPI.loadWarmSnapshot(AppState.horizonMode, AppState.anchorDate, AppState.customStartDate, AppState.customEndDate)
       : null;
-    if (warm && warm.data && AppState.activeWorkspace !== 'indents') {
+    if (warm && warm.data) {
       AppState.movementData = warm.data;
       if (warm.data.horizon && warm.data.horizon.available_dates) {
         AppState.availableDates = warm.data.horizon.available_dates;
@@ -93,10 +131,16 @@
       }
       renderHeaderHorizonBar(warm.data.horizon);
       updatePortalFreshnessUI(warm.data);
-      renderActiveWorkspace();
+      if (AppState.activeWorkspace === 'trucks' && typeof AppAPI.loadTrucksSnapshot === 'function') {
+        const warmTrucks = AppAPI.loadTrucksSnapshot();
+        if (warmTrucks) AppState.trucksData = warmTrucks;
+      }
+      if (AppState.activeWorkspace !== 'indents') {
+        renderActiveWorkspace();
+        hasWarmPaint = true;
+      }
       const ind = document.getElementById('sync-status-indicator');
-      if (ind) ind.innerText = 'Syncing...';
-      hasWarmPaint = true;
+      if (ind) ind.innerText = 'Updating…';
     }
 
     // 5. Verify Auth & fetch fresh live horizon (WebSocket is opened on-demand only to keep Fly.io idle costs at zero)
@@ -114,10 +158,43 @@
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      lastHiddenAt = Date.now();
       clearTimeout(wsReconnectTimer);
       wsReconnectTimer = null;
-    } else if (AppState.isAuthenticated && (isSyncModalOpen || isScraperJobActive) && !AppState.scraperWs) {
+      return;
+    }
+    const awayMs = lastHiddenAt ? (Date.now() - lastHiddenAt) : 0;
+    if (!AppState.isAuthenticated) {
+      if (authRetryTimer) {
+        bootAuthenticatedSession(Boolean(AppState.movementData));
+      }
+      return;
+    }
+    if ((isSyncModalOpen || isScraperJobActive) && !AppState.scraperWs) {
       initScraperWebSocket();
+    }
+    // Pre-wake Fly.io quietly when returning to a mobile tab after >2 min idle, and soft-refresh if >5 min stale
+    if (awayMs > 120000) {
+      AppAPI.wakeServerQuietly();
+      const staleMs = lastFreshDataAt ? (Date.now() - lastFreshDataAt) : Infinity;
+      if (staleMs > 300000 && !activeHorizonAbortController) {
+        window.refreshCurrentHorizon(false, false);
+        if (AppState.activeWorkspace === 'trucks' && typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks.refreshFleet) {
+          WorkspaceTrucks.refreshFleet();
+        }
+      }
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (!AppState.isAuthenticated) {
+      bootAuthenticatedSession(Boolean(AppState.movementData));
+      return;
+    }
+    AppAPI.wakeServerQuietly();
+    const ind = document.getElementById('sync-status-indicator');
+    if (isCurrentlyWaking || (ind && ind.innerText === 'Offline') || !AppState.movementData) {
+      window.refreshCurrentHorizon(false, false);
     }
   });
 
@@ -289,6 +366,8 @@
     if (e) e.preventDefault();
     const u = (document.getElementById('login-username').value || '').trim();
     const p = document.getElementById('login-password').value; // NOT trimmed
+    const rememberEl = document.getElementById('login-remember');
+    const rememberMe = rememberEl ? Boolean(rememberEl.checked) : true;
     const errEl = document.getElementById('login-error-msg');
     const submitBtn = e && e.target ? e.target.querySelector('button[type="submit"]') : null;
     const origBtnHTML = submitBtn ? submitBtn.innerHTML : '';
@@ -299,7 +378,7 @@
     }
 
     try {
-      await AppAPI.login(u, p);
+      await AppAPI.login(u, p, rememberMe);
       showAuthModal(false);
       updateUserBadge();
       AppUtils.showToast('Terminal session authorized', 'success');
@@ -532,11 +611,11 @@
     const fetchTimeoutId = setTimeout(() => {
       didTimeout = true;
       controller.abort();
-    }, 25000);
+    }, 48000);
 
     const ind = document.getElementById('sync-status-indicator');
     const bar = document.getElementById('top-loading-bar');
-    if (ind) ind.innerText = 'Syncing...';
+    if (ind && !isCurrentlyWaking) ind.innerText = 'Updating…';
     if (bar) bar.classList.add('active');
 
     if (!AppState.movementData) {
@@ -575,11 +654,13 @@
 
       // Persist state in URL hash
       syncStateToUrlHash();
+      lastFreshDataAt = Date.now();
 
       if (ind) {
         ind.innerText = 'Live';
         const syncBtn = document.getElementById('sync-console-btn');
         if (syncBtn) {
+          syncBtn.classList.remove('is-waking');
           syncBtn.title = `Assam State Excise Live Terminal • Portal updated: ${data.last_updated_full || data.last_updated || 'Live'}`;
         }
       }

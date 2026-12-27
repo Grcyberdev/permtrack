@@ -475,12 +475,27 @@ async def read_root():
                     _INDEX_HTML_CACHE["mtime"] = mtime
             return HTMLResponse(
                 content=_INDEX_HTML_CACHE["content"],
-                headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+                headers={"Cache-Control": "no-cache, must-revalidate"}
             )
         except Exception:
             with open(index_path, "r", encoding="utf-8") as f:
-                return HTMLResponse(content=f.read(), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+                return HTMLResponse(content=f.read(), headers={"Cache-Control": "no-cache, must-revalidate"})
     return HTMLResponse(content="<h1>Permit Tracker Dashboard</h1><p>Static index.html not found.</p>", status_code=404)
+
+@app.get("/sw.js")
+async def serve_service_worker():
+    sw_path = os.path.join(STATIC_DIR, "sw.js")
+    if os.path.exists(sw_path):
+        with open(sw_path, "r", encoding="utf-8") as f:
+            return Response(
+                content=f.read(),
+                media_type="application/javascript",
+                headers={
+                    "Cache-Control": "no-cache, must-revalidate",
+                    "Service-Worker-Allowed": "/"
+                }
+            )
+    return Response(status_code=404)
 
 def get_sorted_backup_files(config_dir):
     """

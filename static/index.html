@@ -19,7 +19,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261216_07">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261227_01">
 </head>
 <body>
   <div id="top-loading-bar" class="top-loading-bar" aria-hidden="true"></div>
@@ -442,7 +442,11 @@
           <label style="font-size:0.75rem;text-transform:uppercase;color:var(--text-muted);font-weight:600;display:block;margin-bottom:4px;">Password</label>
           <input type="password" id="login-password" class="search-input" required autocomplete="current-password" placeholder="••••••••••••" />
         </div>
-        <button type="submit" class="action-btn" style="background:var(--accent-amber);color:#090B10;font-weight:700;justify-content:center;padding:10px;margin-top:0.5rem;">
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;min-height:32px;user-select:none;">
+          <input type="checkbox" id="login-remember" checked style="width:16px;height:16px;accent-color:var(--accent-amber);cursor:pointer;" />
+          <span>Keep me signed in on this device (30 days)</span>
+        </label>
+        <button type="submit" class="action-btn" style="background:var(--accent-amber);color:#090B10;font-weight:700;justify-content:center;padding:10px;margin-top:0.25rem;">
           Authenticate Terminal →
         </button>
       </form>
@@ -457,19 +461,19 @@
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container"></div>
 
-  <!-- Modular Frontend Architecture Scripts -->
-  <script src="/static/js/state.js?v=20261216_07"></script>
-  <script src="/static/js/utils.js?v=20261216_07"></script>
-  <script src="/static/js/api.js?v=20261216_07"></script>
-  <script src="/static/js/components.js?v=20261216_07"></script>
-  <script src="/static/js/workspace-pulse.js?v=20261216_07"></script>
-  <script src="/static/js/workspace-products.js?v=20261216_07"></script>
-  <script src="/static/js/workspace-indents.js?v=20261216_07"></script>
-  <script src="/static/js/workspace-parties.js?v=20261216_07"></script>
-  <script src="/static/js/workspace-godown.js?v=20261216_07"></script>
-  <script src="/static/js/workspace-trucks.js?v=20261216_07"></script>
-  <script src="/static/js/exports.js?v=20261216_07"></script>
-  <script src="/static/js/app.js?v=20261216_07"></script>
+  <!-- Modular Frontend Architecture Scripts (deferred so HTML/CSS paint immediately without blocking) -->
+  <script defer src="/static/js/state.js?v=20261227_01"></script>
+  <script defer src="/static/js/utils.js?v=20261227_01"></script>
+  <script defer src="/static/js/api.js?v=20261227_01"></script>
+  <script defer src="/static/js/components.js?v=20261227_01"></script>
+  <script defer src="/static/js/workspace-pulse.js?v=20261227_01"></script>
+  <script defer src="/static/js/workspace-products.js?v=20261227_01"></script>
+  <script defer src="/static/js/workspace-indents.js?v=20261227_01"></script>
+  <script defer src="/static/js/workspace-parties.js?v=20261227_01"></script>
+  <script defer src="/static/js/workspace-godown.js?v=20261227_01"></script>
+  <script defer src="/static/js/workspace-trucks.js?v=20261227_01"></script>
+  <script defer src="/static/js/exports.js?v=20261227_01"></script>
+  <script defer src="/static/js/app.js?v=20261227_01"></script>
 
 </body>
 </html>
