@@ -440,6 +440,84 @@ class TestScraperIntegrityFixes(unittest.TestCase):
         self.assertEqual(final_completed[0]["Product Name"], "TRUE BRAND B")
         self.assertEqual(final_completed[0]["Cases"], 22)
 
+    def test_detect_corrupted_indents_flags_pass2_hybrid_stale_modal_injection(self):
+        """
+        Hybrid Pass-2 stale-modal corruption: Retailer B succeeded on Form-34 (has Vehicle Number
+        and 'Elegant Brand' rows) AND merge_brand_data Pass 2 appended Retailer A's stale modal
+        rows with synthetic Category='IMFL'/'Beer' and LPL=round(BL*0.75, 2).
+        """
+        donor_indent = [
+            {
+                "Indent Number": "IND_DONOR_A",
+                "Product Name": "KINGFISHER ORIGINAL STRONG BEER",
+                "Category": "Strong Beer",
+                "Size": "650",
+                "Pack Size": "650/12",
+                "Cases": 20,
+                "Bottles": 0,
+                "Bulk Litres": 156.0,
+                "LPL": 0.0,
+                "Vehicle Number": "AS01AA1111",
+            },
+            {
+                "Indent Number": "IND_DONOR_A",
+                "Product Name": "ROYAL STAG WHISKY",
+                "Category": "Elegant Brand",
+                "Size": "750",
+                "Pack Size": "750/12",
+                "Cases": 10,
+                "Bottles": 0,
+                "Bulk Litres": 90.0,
+                "LPL": 67.5,
+                "Vehicle Number": "AS01AA1111",
+            },
+        ]
+        victim_indent = [
+            {
+                "Indent Number": "IND_VICTIM_B",
+                "Product Name": "OLD MONK RUM",
+                "Category": "General Brand",
+                "Size": "750",
+                "Pack Size": "750/12",
+                "Cases": 5,
+                "Bottles": 0,
+                "Bulk Litres": 45.0,
+                "LPL": 33.75,
+                "Vehicle Number": "AS01BB2222",
+            },
+            # Injected via Pass 2 from IND_DONOR_A stale modal:
+            {
+                "Indent Number": "IND_VICTIM_B",
+                "Product Name": "KINGFISHER ORIGINAL STRONG BEER",
+                "Category": "Beer",
+                "Size": "650",
+                "Pack Size": "650/12",
+                "Cases": 20,
+                "Bottles": 0,
+                "Bulk Litres": 156.0,
+                "LPL": 117.0,
+                "Vehicle Number": "AS01BB2222",
+            },
+            {
+                "Indent Number": "IND_VICTIM_B",
+                "Product Name": "ROYAL STAG WHISKY",
+                "Category": "IMFL",
+                "Size": "750",
+                "Pack Size": "750/12",
+                "Cases": 10,
+                "Bottles": 0,
+                "Bulk Litres": 90.0,
+                "LPL": 67.5,
+                "Vehicle Number": "AS01BB2222",
+            },
+        ]
+        corrupted = detect_corrupted_indents({
+            "IND_DONOR_A": donor_indent,
+            "IND_VICTIM_B": victim_indent,
+        })
+        self.assertNotIn("IND_DONOR_A", corrupted)
+        self.assertIn("IND_VICTIM_B", corrupted)
+
 
 if __name__ == "__main__":
     unittest.main()

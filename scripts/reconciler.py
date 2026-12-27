@@ -732,6 +732,23 @@ def has_bl_quantity_mismatch(items: List[Dict[str, Any]]) -> bool:
     return False
 
 
+def _is_synthetic_pass2_imfl_row(it: Dict[str, Any]) -> bool:
+    """
+    Identifies rows synthesized by merge_brand_data() Pass 2 (which sets Category to literal
+    'IMFL' or 'Beer' and LPL = round(Bulk Litres * 0.75, 2)). Real Assam Excise Form-34 IMFL
+    tables use official category labels such as 'Elegant Brand', 'Strong Beer', 'General Brand', etc.
+    """
+    cat = str(it.get("Category") or "").strip()
+    if cat not in ("IMFL", "Beer"):
+        return False
+    try:
+        bl = float(it.get("Bulk Litres") or 0)
+        lpl = float(it.get("LPL") or 0)
+    except (ValueError, TypeError):
+        return False
+    return bl > 0 and abs(lpl - round(bl * 0.75, 2)) < 0.02
+
+
 def detect_corrupted_indents(records_by_indent: Dict[str, List[Dict[str, Any]]]) -> Set[str]:
     """
     Identifies completed indent IDs that should NOT be trusted from cache and SHOULD be
@@ -740,16 +757,19 @@ def detect_corrupted_indents(records_by_indent: Dict[str, List[Dict[str, Any]]])
       2. Rows with Bulk Litres vs Cases/Bottles quantity corruption.
       3. Vehicle-less indents sharing an identical multi-item / high-volume SKU fingerprint
          with another indent in the same batch (stale-modal clones).
+      4. Hybrid Pass-2 stale-modal injections: Form-34 indents that also contain synthetic
+         Pass-2 ('IMFL'/'Beer') rows whose SKUs overlap >=50% with another indent in the same batch.
     """
     corrupted: Set[str] = set()
     fp_to_iids: Dict[tuple, List[str]] = {}
+    sku_sets: Dict[str, Set[tuple]] = {}
 
     for iid, items in (records_by_indent or {}).items():
         if not items:
             continue
         if not is_form34_verified_indent(items) or has_bl_quantity_mismatch(items):
             corrupted.add(iid)
-        fp = tuple(sorted(
+        skus = {
             (
                 normalize_brand_key(it.get("Product Name")),
                 normalize_size(it.get("Size")),
@@ -757,7 +777,9 @@ def detect_corrupted_indents(records_by_indent: Dict[str, List[Dict[str, Any]]])
                 int(float(it.get("Bottles") or 0)),
             )
             for it in items
-        ))
+        }
+        sku_sets[iid] = skus
+        fp = tuple(sorted(skus))
         fp_to_iids.setdefault(fp, []).append(iid)
 
     for fp, iids in fp_to_iids.items():
@@ -769,5 +791,34 @@ def detect_corrupted_indents(records_by_indent: Dict[str, List[Dict[str, Any]]])
             tot_cases = sum(float(it.get("Cases") or 0) for it in items)
             if not has_veh and (len(items) >= 2 or tot_cases >= 10):
                 corrupted.add(iid)
+
+    # Check 4: Hybrid Pass-2 stale-modal injections (Form-34 rows + another retailer's Pass-2 rows)
+    for iid, items in (records_by_indent or {}).items():
+        if not items or iid in corrupted:
+            continue
+        p2_rows = [it for it in items if _is_synthetic_pass2_imfl_row(it)]
+        if not p2_rows:
+            continue
+        non_p2_rows = [it for it in items if not _is_synthetic_pass2_imfl_row(it)]
+        if not non_p2_rows:
+            continue
+        p2_skus = {
+            (
+                normalize_brand_key(it.get("Product Name")),
+                normalize_size(it.get("Size")),
+                int(float(it.get("Cases") or 0)),
+                int(float(it.get("Bottles") or 0)),
+            )
+            for it in p2_rows
+        }
+        if not p2_skus:
+            continue
+        for other_iid, oset in sku_sets.items():
+            if other_iid == iid:
+                continue
+            overlap = len(p2_skus.intersection(oset))
+            if overlap >= 1 and (overlap / len(p2_skus)) >= 0.5:
+                corrupted.add(iid)
+                break
 
     return corrupted
