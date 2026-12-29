@@ -1603,7 +1603,7 @@ const WorkspaceTrucks = {
             </div>
             <span class="table-stats-badge">${suppliers.length}</span>
           </div>
-          <div class="table-responsive" tabindex="0" role="region" aria-label="Inbound supplier breakdown" style="max-height:520px;">
+          <div class="table-responsive desktop-table-view" tabindex="0" role="region" aria-label="Inbound supplier breakdown" style="max-height:520px;">
             <table class="data-table">
               <thead>
                 <tr>
@@ -1624,6 +1624,19 @@ const WorkspaceTrucks = {
                 `).join('')}
               </tbody>
             </table>
+          </div>
+          <div class="mob-stock-list">
+            ${suppliers.length === 0 ? `<div style="text-align:center;padding:1.5rem;color:var(--text-muted);font-size:0.84rem;">No suppliers in period</div>` : suppliers.map(s => `
+              <button type="button" class="mob-stock-row" data-action="stock-filter-supplier" data-supplier="${AppUtils.escapeHtml(s.name)}">
+                <div class="mob-sr-main">
+                  <div class="mob-sr-name">${AppUtils.escapeHtml(s.name)}</div>
+                  <div class="mob-sr-sub"><span>${s.trucks} ${s.trucks === 1 ? 'truck' : 'trucks'}</span> · <span class="num-tabular">${((s.cases / maxCs) * 100).toFixed(1)}% share</span></div>
+                </div>
+                <div class="mob-sr-val num-tabular">
+                  <strong>${this.formatCasesClean(s.cases)} cs</strong>
+                </div>
+              </button>
+            `).join('')}
           </div>
         </div>
       </div>

@@ -19,7 +19,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261227_01">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261229_01">
 </head>
 <body>
   <div id="top-loading-bar" class="top-loading-bar" aria-hidden="true"></div>
@@ -295,8 +295,8 @@
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
               <span>Sync Today Now</span>
             </button>
-            <div style="display:flex;align-items:center;gap:0.35rem;">
-              <input type="date" id="sync-backfill-date-input" class="search-input" style="padding:5px 8px;font-size:0.8rem;height:32px;width:145px;" />
+            <div style="display:flex;align-items:center;gap:0.35rem;flex:1;min-width:220px;">
+              <input type="date" id="sync-backfill-date-input" class="search-input" style="padding:5px 8px;font-size:0.8rem;min-height:34px;flex:1;min-width:145px;" />
               <button class="action-btn" onclick="triggerBackfillFromInput()" title="Trigger cloud backfill for selected date">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
                 <span>Backfill Date</span>
@@ -462,18 +462,18 @@
   <div id="toast-container" class="toast-container"></div>
 
   <!-- Modular Frontend Architecture Scripts (deferred so HTML/CSS paint immediately without blocking) -->
-  <script defer src="/static/js/state.js?v=20261227_01"></script>
-  <script defer src="/static/js/utils.js?v=20261227_01"></script>
-  <script defer src="/static/js/api.js?v=20261227_01"></script>
-  <script defer src="/static/js/components.js?v=20261227_01"></script>
-  <script defer src="/static/js/workspace-pulse.js?v=20261227_01"></script>
-  <script defer src="/static/js/workspace-products.js?v=20261227_01"></script>
-  <script defer src="/static/js/workspace-indents.js?v=20261227_01"></script>
-  <script defer src="/static/js/workspace-parties.js?v=20261227_01"></script>
-  <script defer src="/static/js/workspace-godown.js?v=20261227_01"></script>
-  <script defer src="/static/js/workspace-trucks.js?v=20261227_01"></script>
-  <script defer src="/static/js/exports.js?v=20261227_01"></script>
-  <script defer src="/static/js/app.js?v=20261227_01"></script>
+  <script defer src="/static/js/state.js?v=20261229_01"></script>
+  <script defer src="/static/js/utils.js?v=20261229_01"></script>
+  <script defer src="/static/js/api.js?v=20261229_01"></script>
+  <script defer src="/static/js/components.js?v=20261229_01"></script>
+  <script defer src="/static/js/workspace-pulse.js?v=20261229_01"></script>
+  <script defer src="/static/js/workspace-products.js?v=20261229_01"></script>
+  <script defer src="/static/js/workspace-indents.js?v=20261229_01"></script>
+  <script defer src="/static/js/workspace-parties.js?v=20261229_01"></script>
+  <script defer src="/static/js/workspace-godown.js?v=20261229_01"></script>
+  <script defer src="/static/js/workspace-trucks.js?v=20261229_01"></script>
+  <script defer src="/static/js/exports.js?v=20261229_01"></script>
+  <script defer src="/static/js/app.js?v=20261229_01"></script>
 
 </body>
 </html>

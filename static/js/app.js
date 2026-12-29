@@ -259,7 +259,7 @@
         AppState.customStartDate = start;
         AppState.customEndDate = end;
       }
-      if (sub && ['brands', 'packs', 'picklist'].includes(sub)) {
+      if (sub && ['brands', 'costing', 'packs', 'picklist'].includes(sub)) {
         AppState.productSubView = sub;
       }
       const truckTab = p.get('truckTab');
@@ -1321,9 +1321,14 @@
     });
   };
 
+  window.syncStateToUrlHash = syncStateToUrlHash;
+
   window.resetActiveFilters = function() {
     AppState.categoryFilter = 'ALL';
     AppState.productSearchQuery = '';
+    AppState.costSearchQuery = '';
+    AppState.costPackFilter = 'ALL';
+    AppState.costShowUnpriced = false;
     AppState.indentSearchQuery = '';
     AppState.partySearchQuery = '';
     AppState.truckSearchQuery = '';
@@ -1944,7 +1949,16 @@
   function focusActiveSearch() {
     const ws = AppState.activeWorkspace;
     if (ws === 'trucks') {
-      const inp = document.getElementById('trucks-search-input');
+      const inp = document.getElementById(window.innerWidth <= 768 ? 'trucks-mobile-search-input' : 'trucks-search-input')
+        || document.getElementById('trucks-search-input');
+      if (inp) {
+        inp.focus();
+        inp.select();
+        return;
+      }
+    }
+    if (ws === 'products' && AppState.productSubView === 'costing') {
+      const inp = document.getElementById('cost-search-input');
       if (inp) {
         inp.focus();
         inp.select();

@@ -92,9 +92,12 @@ const WorkspaceParties = {
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
           <input
-            type="text"
+            type="search"
             id="parties-search-input"
             class="search-input"
+            inputmode="search"
+            enterkeyhint="search"
+            autocomplete="off"
             placeholder="Search retailer name, shop or district..."
             value="${AppUtils.escapeHtml(AppState.partySearchQuery)}"
           />

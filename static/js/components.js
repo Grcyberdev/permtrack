@@ -335,7 +335,7 @@ const AppComponents = {
         </svg>
         <div id="chart-floating-tooltip" class="chart-floating-tooltip"></div>
       </div>
-      <div style="display:flex;align-items:center;justify-content:center;gap:1.5rem;margin-top:0.6rem;font-size:0.75rem;color:var(--text-secondary);">
+      <div style="display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:0.5rem 1.15rem;margin-top:0.6rem;font-size:0.75rem;color:var(--text-secondary);">
         <span style="display:flex;align-items:center;gap:5px;"><span class="cat-dot dot-beer"></span>Beer</span>
         <span style="display:flex;align-items:center;gap:5px;"><span class="cat-dot dot-imfl"></span>IMFL</span>
         <span style="display:flex;align-items:center;gap:5px;"><span class="cat-dot dot-cs"></span>CS</span>

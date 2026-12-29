@@ -300,20 +300,23 @@ const WorkspaceIndents = {
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
           <input
-            type="text"
+            type="search"
             id="indents-search-input"
             class="search-input"
+            inputmode="search"
+            enterkeyhint="search"
+            autocomplete="off"
             placeholder="Search Retailer, Licensee, Code, Permit #, Transit Pass, Vehicle, Brand..."
             value="${AppUtils.escapeHtml(AppState.indentSearchQuery)}"
           />
           <button class="search-clear-btn" data-action="clear-search" data-target="indents-search-input" title="Clear Search">✕</button>
           <span class="search-kbd-hint">/</span>
         </div>
-        <div style="display:flex;align-items:center;gap:0.75rem;">
+        <div class="toolbar-meta-row">
           <span class="table-stats-badge" id="indents-stats-badge">
             Loading...
           </span>
-          <button class="action-btn" id="indents-expand-all-btn" data-action="toggle-all-expansions">
+          <button type="button" class="action-btn" id="indents-expand-all-btn" data-action="toggle-all-expansions">
             ${this.expandedPermits.size > 0 ? 'Collapse All' : 'Expand All'}
           </button>
         </div>
