@@ -1359,6 +1359,7 @@ async def get_godown_monthly_summary(request: Request):
                         "Cases": float(rec.get("Cases") or 0),
                         "Bottles": int(rec.get("Bottles") or 0),
                         "Size": str(rec.get("Size") or rec.get("Pack Size") or "Unknown"),
+                        "Pack Size": str(rec.get("Pack Size") or ""),
                         "Total MRP": float(rec.get("Total MRP") or 0),
                         "Bond Type": str(rec.get("Bond Type") or ""),
                         "Category": str(rec.get("Category") or ""),
@@ -1393,6 +1394,8 @@ async def get_godown_monthly_summary(request: Request):
     
     # Group by month
     months = {}
+    summary_cost_catalog = get_cached_cost_catalog(config_dir)
+    summary_brand_aliases = _load_brand_aliases(config_dir)
     for date_key in sorted_date_keys:
         fallback_filename = by_date.get(date_key, {}).get("filename", f"backup_permits_{date_key}_000000.json")
         year, month, day = int(date_key[:4]), int(date_key[4:6]), int(date_key[6:8])
@@ -1457,14 +1460,15 @@ async def get_godown_monthly_summary(request: Request):
             permits_count += 1
             c = float(rec.get("Cases") or 0)
             b = int(rec.get("Bottles") or 0)
-            pack_size = str(rec.get("Pack Size") or rec.get("Size") or "Unknown")
-            b_per_cs = automation_utils.get_bottles_per_case(rec.get("Size"), pack_size=pack_size)
+            pack_size, b_per_cs = cost_cat.resolve_authoritative_pack_and_bpc(
+                rec, summary_cost_catalog, brand_aliases=summary_brand_aliases
+            )
             eq = (b / b_per_cs) if b_per_cs > 0 else 0.0
             tot_eq = c + eq
             mrp_val = float(rec.get("Total MRP") or 0)
             cat = get_cat(rec)
             raw_bn = str(rec.get("Product Name") or "Unknown Brand").strip()
-            _ck_ms, _fam_ms = resolve_canonical_brand(raw_bn, _load_brand_aliases(config_dir))
+            _ck_ms, _fam_ms = resolve_canonical_brand(raw_bn, summary_brand_aliases)
             brand_name = _fam_ms or clean_brand_display_name(raw_bn)
             party_name = rec.get("Retailer Name") or "Unknown Licensee"
 
@@ -2184,8 +2188,9 @@ def _compute_movement_analytics_sync(
             if rolling_start_key <= eff_k <= rolling_end_key:
                 rc_cases = float(raw_rec.get("Cases") or 0)
                 rc_btls = int(raw_rec.get("Bottles") or 0)
-                rc_pack = str(raw_rec.get("Pack Size") or raw_rec.get("Size") or "Unknown")
-                rc_bpc = automation_utils.get_bottles_per_case(raw_rec.get("Size"), pack_size=rc_pack)
+                rc_pack, rc_bpc = cost_cat.resolve_authoritative_pack_and_bpc(
+                    raw_rec, cost_catalog_data, brand_aliases=brand_alias_map
+                )
                 rc_eq = rc_cases + ((rc_btls / rc_bpc) if rc_bpc > 0 else 0.0)
                 if rc_eq > 0:
                     raw_b_all = str(raw_rec.get("Product Name") or "Unknown Brand").strip()
@@ -2208,8 +2213,9 @@ def _compute_movement_analytics_sync(
     for rec, eff_k in completed_in_mtd:
         c = float(rec.get("Cases") or 0)
         b = int(rec.get("Bottles") or 0)
-        pack_size = str(rec.get("Pack Size") or rec.get("Size") or "Unknown")
-        bpc = automation_utils.get_bottles_per_case(rec.get("Size"), pack_size=pack_size)
+        pack_size, bpc = cost_cat.resolve_authoritative_pack_and_bpc(
+            rec, cost_catalog_data, brand_aliases=brand_alias_map
+        )
         eq = (b / bpc) if bpc > 0 else 0.0
         tot_eq = c + eq
         curr_mrp = float(rec.get("Total MRP") or 0)
@@ -2322,8 +2328,9 @@ def _compute_movement_analytics_sync(
     for rec, eff_k in completed_in_horizon:
         c = float(rec.get("Cases") or 0)
         b = int(rec.get("Bottles") or 0)
-        pack_size = str(rec.get("Pack Size") or rec.get("Size") or "Unknown")
-        bpc = automation_utils.get_bottles_per_case(rec.get("Size"), pack_size=pack_size)
+        pack_size, bpc = cost_cat.resolve_authoritative_pack_and_bpc(
+            rec, cost_catalog_data, brand_aliases=brand_alias_map
+        )
         eq = (b / bpc) if bpc > 0 else 0.0
         tot_eq = c + eq
         mrp_val = float(rec.get("Total MRP") or 0)
@@ -2530,8 +2537,9 @@ def _compute_movement_analytics_sync(
     for prec in pending_in_horizon:
         c = float(prec.get("Cases") or 0)
         b = int(prec.get("Bottles") or 0)
-        pack_size = str(prec.get("Pack Size") or prec.get("Size") or "Unknown")
-        bpc = automation_utils.get_bottles_per_case(prec.get("Size"), pack_size=pack_size)
+        pack_size, bpc = cost_cat.resolve_authoritative_pack_and_bpc(
+            prec, cost_catalog_data, brand_aliases=brand_alias_map
+        )
         eq = (b / bpc) if bpc > 0 else 0.0
         tot_eq = c + eq
         mrp_val = float(prec.get("Total MRP") or 0)
@@ -2921,8 +2929,9 @@ def _compute_movement_analytics_sync(
     for prec, _ in completed_in_prev:
         c = float(prec.get("Cases") or 0)
         b = int(prec.get("Bottles") or 0)
-        pack_size = str(prec.get("Pack Size") or prec.get("Size") or "Unknown")
-        bpc = automation_utils.get_bottles_per_case(prec.get("Size"), pack_size=pack_size)
+        pack_size, bpc = cost_cat.resolve_authoritative_pack_and_bpc(
+            prec, cost_catalog_data, brand_aliases=brand_alias_map
+        )
         eq = (b / bpc) if bpc > 0 else 0.0
         tot_eq = c + eq
         mrp_val = float(prec.get("Total MRP") or 0)
@@ -2947,7 +2956,10 @@ def _compute_movement_analytics_sync(
     if include_permits:
         for raw_item in ([r for r, _ in completed_in_horizon] + pending_in_horizon):
             item_copy = dict(raw_item)
-            item_copy["Pack Size"] = normalize_pack_size(item_copy.get("Pack Size"), item_copy.get("Size"))
+            resolved_pack, _ = cost_cat.resolve_authoritative_pack_and_bpc(
+                item_copy, cost_catalog_data, brand_aliases=brand_alias_map
+            )
+            item_copy["Pack Size"] = resolved_pack
             p_ck, p_disp, _ = get_canonical_brand_info(item_copy.get("Product Name"))
             item_copy["Canonical Brand"] = p_disp
             item_copy["Canonical Brand Key"] = p_ck

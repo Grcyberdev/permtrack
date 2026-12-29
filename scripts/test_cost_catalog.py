@@ -337,3 +337,75 @@ def test_teachers_blended_sw_alias_lookup():
     assert hit is not None
     assert hit["basic_per_bottle"] == 780.00
     assert hit["mrp_per_bottle"] == 2100.00
+
+
+def test_2000ml_and_5000ml_and_catalog_bpc_resolution():
+    """2000ml -> 6 b/cs, 5000ml -> 2 b/cs, and SKU-specific 750/6 or 700/6 resolve from cost catalog."""
+    from automation_utils import get_bottles_per_case
+    from reconciler import normalize_pack_size
+
+    assert get_bottles_per_case("2000") == 6
+    assert get_bottles_per_case("2000", "2000/12") == 6
+    assert get_bottles_per_case("2000", "2000/6") == 6
+    assert get_bottles_per_case("5000") == 2
+    assert get_bottles_per_case("5000", "5000/12") == 2
+    assert normalize_pack_size("2000") == "2000/6"
+    assert normalize_pack_size("2000/12", "2000") == "2000/6"
+    assert normalize_pack_size("5000/12", "5000") == "5000/2"
+
+    cat = cc._empty_catalog()
+    cc.upsert_print_indent_lines(
+        cat,
+        [
+            {
+                "Product Name": "COLONEL SCOT BLENDED SCOTCH WHISKY",
+                "Size": "2000",
+                "Pack Size": "2000/6",
+                "bpc": 6,
+                "Category": "IMFL",
+                "Basic Per Bottle": 2351.35,
+                "Unit MRP": 5800.0,
+            },
+            {
+                "Product Name": "CHIVAS REGAL BLENDED SCOTCH WHISKY AGED 18 YRS",
+                "Size": "750",
+                "Pack Size": "750/6",
+                "bpc": 6,
+                "Category": "IMFL",
+                "Basic Per Bottle": 3200.0,
+                "Unit MRP": 7500.0,
+            },
+            {
+                "Product Name": "ROYAL STAG DELUXE WHISKY",
+                "Size": "750",
+                "Pack Size": "750/12",
+                "bpc": 12,
+                "Category": "IMFL",
+                "Basic Per Bottle": 350.0,
+                "Unit MRP": 800.0,
+            },
+        ],
+        indent_number="IND_PACK_1",
+        indent_date="28-Dec-2026",
+    )
+
+    # Synthetic 2000/12 modal record heals to 2000/6 (bpc=6)
+    p1, b1 = cc.resolve_authoritative_pack_and_bpc(
+        {"Product Name": "COLONEL SCOT BLENDED SCOTCH WHISKY", "Size": "2000", "Pack Size": "2000/12"},
+        cat,
+    )
+    assert (p1, b1) == ("2000/6", 6)
+
+    # Synthetic 750/12 modal record for a 6-pack whisky heals to 750/6 (bpc=6)
+    p2, b2 = cc.resolve_authoritative_pack_and_bpc(
+        {"Product Name": "CHIVAS REGAL BLENDED SCOTCH WHISKY AGED 18 YRS", "Size": "750", "Pack Size": "750/12"},
+        cat,
+    )
+    assert (p2, b2) == ("750/6", 6)
+
+    # Standard 750/12 remains 750/12 (bpc=12)
+    p3, b3 = cc.resolve_authoritative_pack_and_bpc(
+        {"Product Name": "ROYAL STAG DELUXE WHISKY", "Size": "750", "Pack Size": "750/12"},
+        cat,
+    )
+    assert (p3, b3) == ("750/12", 12)

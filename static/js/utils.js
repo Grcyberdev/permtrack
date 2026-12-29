@@ -16,6 +16,8 @@ const AppUtils = {
       const denom = parseInt((parts[1].match(/\d+/) || [])[0], 10);
       if (vol === 600 && denom === 12) return 20;
       if (vol === 300 && denom === 24) return 40;
+      if (vol === 2000 && denom === 12) return 6;
+      if (vol === 5000 && denom === 12) return 2;
       if (!isNaN(denom) && denom > 0) return denom;
     }
     const numMatch = raw.match(/\d+/);
@@ -23,6 +25,8 @@ const AppUtils = {
     const ml = parseInt(numMatch[0], 10);
     if (ml === 600) return 20;
     if (ml === 300) return 40;
+    if (ml === 5000) return 2;
+    if (ml === 2000) return 6;
     if (ml > 600) return 12;
     if (ml >= 200) return 24;
     if (ml >= 180) return 48;

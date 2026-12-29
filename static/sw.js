@@ -7,23 +7,23 @@
  *  - Versioned static assets ('/static/*'): CacheFirst for instant 0ms loads.
  *  - API / WebSocket ('/api/*', '/ws/*'): Never cached here (handled by AppAPI).
  */
-const CACHE_NAME = 'permtrack-shell-v20261229_02';
+const CACHE_NAME = 'permtrack-shell-v20261229_03';
 const APP_SHELL_URLS = [
   '/',
   '/static/manifest.json',
-  '/static/css/style.css?v=20261229_02',
-  '/static/js/state.js?v=20261229_02',
-  '/static/js/utils.js?v=20261229_02',
-  '/static/js/api.js?v=20261229_02',
-  '/static/js/components.js?v=20261229_02',
-  '/static/js/workspace-pulse.js?v=20261229_02',
-  '/static/js/workspace-products.js?v=20261229_02',
-  '/static/js/workspace-indents.js?v=20261229_02',
-  '/static/js/workspace-parties.js?v=20261229_02',
-  '/static/js/workspace-godown.js?v=20261229_02',
-  '/static/js/workspace-trucks.js?v=20261229_02',
-  '/static/js/exports.js?v=20261229_02',
-  '/static/js/app.js?v=20261229_02'
+  '/static/css/style.css?v=20261229_03',
+  '/static/js/state.js?v=20261229_03',
+  '/static/js/utils.js?v=20261229_03',
+  '/static/js/api.js?v=20261229_03',
+  '/static/js/components.js?v=20261229_03',
+  '/static/js/workspace-pulse.js?v=20261229_03',
+  '/static/js/workspace-products.js?v=20261229_03',
+  '/static/js/workspace-indents.js?v=20261229_03',
+  '/static/js/workspace-parties.js?v=20261229_03',
+  '/static/js/workspace-godown.js?v=20261229_03',
+  '/static/js/workspace-trucks.js?v=20261229_03',
+  '/static/js/exports.js?v=20261229_03',
+  '/static/js/app.js?v=20261229_03'
 ];
 
 self.addEventListener('install', (event) => {

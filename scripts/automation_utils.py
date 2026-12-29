@@ -209,11 +209,17 @@ def get_bottles_per_case(size_val, pack_size=None, *args, **kwargs):
                 if m:
                     denom = int(m[0])
                     vol = int(m_vol[0]) if m_vol else 0
-                    # Canonicalize historical synthetic CS fallbacks (600/12 -> 20, 300/24 -> 40)
+                    # Canonicalize historical synthetic fallbacks:
+                    # Assam CS cases are strictly 12.0 BL (600/20, 300/40);
+                    # 2000ml bottles are strictly 6 b/cs (2000/6); 5000ml kegs are 2 b/cs (5000/2).
                     if vol == 600 and denom == 12:
                         return 20
                     if vol == 300 and denom == 24:
                         return 40
+                    if vol == 2000 and denom == 12:
+                        return 6
+                    if vol == 5000 and denom == 12:
+                        return 2
                     if denom > 0:
                         return denom
 
@@ -228,6 +234,10 @@ def get_bottles_per_case(size_val, pack_size=None, *args, **kwargs):
             return 20
         if s == 300:
             return 40
+        if s == 5000:
+            return 2
+        if s == 2000:
+            return 6
         if s > 600:
             return 12
         if s >= 200:

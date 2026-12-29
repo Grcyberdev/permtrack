@@ -503,6 +503,10 @@ def normalize_pack_size(pack_size: Any, size_val: Any = None) -> str:
                 return "600/20"
             if vol == 300 and denom == 24:
                 return "300/40"
+            if vol == 2000 and denom == 12:
+                return "2000/6"
+            if vol == 5000 and denom == 12:
+                return "5000/2"
         return p_str
     try:
         from automation_utils import get_bottles_per_case
@@ -515,6 +519,10 @@ def normalize_pack_size(pack_size: Any, size_val: Any = None) -> str:
                     return 20
                 if sz == 300:
                     return 40
+                if sz == 5000:
+                    return 2
+                if sz == 2000:
+                    return 6
                 return 24 if sz == 375 else (12 if sz > 600 else (48 if sz == 180 else (24 if sz >= 200 else 96)))
     m = re.findall(r'\d+', p_str)
     if m:

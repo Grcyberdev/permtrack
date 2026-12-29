@@ -941,6 +941,45 @@ def lookup_sku_cost(
     return None
 
 
+def resolve_authoritative_pack_and_bpc(
+    rec: Dict[str, Any],
+    catalog: Optional[Dict[str, Any]],
+    brand_aliases: Optional[Dict[str, str]] = None,
+) -> Tuple[str, int]:
+    """
+    Returns (canonical_pack_size, bottles_per_case) for a permit record.
+    Applies standard Assam excise normalization first (including 600/20, 300/40, 2000/6, 5000/2),
+    and when a record carries the generic synthetic '/12' fallback (from modal scrapes that omit
+    the case denominator), checks sku_cost_catalog (official printindent) for SKU-specific packs
+    such as 700/6 or 750/6 without modifying historical backup files.
+    """
+    raw_pack = rec.get("Pack Size")
+    raw_size = rec.get("Size")
+    norm_pack = normalize_pack_size(raw_pack, raw_size)
+    bpc = get_bpc_fallback(norm_pack, raw_size, rec.get("Category"))
+    if bpc <= 0:
+        bpc = 12
+
+    # Only override generic '/12' (or bare size) when official catalog confirms a different BPC for the same bottle size
+    if catalog and (norm_pack.endswith("/12") or "/" not in norm_pack):
+        rec_vol = normalize_size(raw_size or norm_pack)
+        if rec_vol:
+            entry = lookup_sku_cost(
+                catalog,
+                rec.get("Product Name"),
+                size_val=rec_vol,
+                brand_code=rec.get("Brand Code"),
+                brand_aliases=brand_aliases,
+            )
+            if entry:
+                entry_vol = normalize_size(entry.get("size_ml") or entry.get("pack_size") or "")
+                entry_bpc = int(entry.get("bpc") or 0)
+                if entry_vol == rec_vol and entry_bpc > 0 and entry_bpc != bpc:
+                    return (f"{rec_vol}/{entry_bpc}", entry_bpc)
+
+    return (norm_pack, bpc)
+
+
 def enrich_record_with_costs(
     rec: Dict[str, Any],
     catalog: Optional[Dict[str, Any]],
