@@ -8,8 +8,10 @@ const AppAPI = {
   _permitsInFlight: null,
   _permitsInFlightKey: null,
   _trucksPrefetchStarted: false,
+  _costPrefetchStarted: false,
   _warmSnapshotKey: 'permtrack_warm_snapshot_v2',
   _trucksSnapshotKey: 'permtrack_trucks_snapshot_v1',
+  _costSnapshotKey: 'permtrack_cost_catalog_snapshot_v1',
   _warmSnapshotTTL: 12 * 60 * 60 * 1000,
   _wakePingInFlight: null,
 
@@ -30,6 +32,7 @@ const AppAPI = {
   clearWarmSnapshot() {
     try { localStorage.removeItem(this._warmSnapshotKey); } catch (_) {}
     try { localStorage.removeItem(this._trucksSnapshotKey); } catch (_) {}
+    try { localStorage.removeItem(this._costSnapshotKey); } catch (_) {}
     try { sessionStorage.removeItem('permtrack_warm_snapshot_v1'); } catch (_) {}
     try { sessionStorage.removeItem(this._warmSnapshotKey); } catch (_) {}
   },
@@ -113,6 +116,55 @@ const AppAPI = {
       return parsed.data;
     } catch (_) {
       return null;
+    }
+  },
+
+  saveCostCatalogSnapshot(data) {
+    if (!data || !Array.isArray(data.items)) return;
+    const store = this._getStorage();
+    if (!store) return;
+    try {
+      const payload = {
+        ts: Date.now(),
+        data: { ...data, _isWarmSnapshot: true }
+      };
+      const serialized = JSON.stringify(payload);
+      if (serialized.length <= 1500000) {
+        store.setItem(this._costSnapshotKey, serialized);
+      }
+    } catch (_) {}
+  },
+
+  loadCostCatalogSnapshot() {
+    const store = this._getStorage();
+    if (!store) return null;
+    try {
+      const raw = store.getItem(this._costSnapshotKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.data || !parsed.ts) return null;
+      if ((Date.now() - parsed.ts) > this._warmSnapshotTTL) {
+        try { store.removeItem(this._costSnapshotKey); } catch (_) {}
+        return null;
+      }
+      return parsed.data;
+    } catch (_) {
+      return null;
+    }
+  },
+
+  prefetchCostCatalog() {
+    if (this._costPrefetchStarted) return;
+    if (AppState.costCatalogData && !AppState.costCatalogData._isWarmSnapshot) return;
+    this._costPrefetchStarted = true;
+    const run = () => {
+      if (!AppState.isAuthenticated) return;
+      this.fetchCostCatalog(false).catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(run, { timeout: 2500 });
+    } else {
+      setTimeout(run, 1100);
     }
   },
 
@@ -620,8 +672,14 @@ const AppAPI = {
   },
 
   async fetchCostCatalog(force = false) {
-    if (!force && AppState.costCatalogData) {
+    if (!force && AppState.costCatalogData && !AppState.costCatalogData._isWarmSnapshot) {
       return AppState.costCatalogData;
+    }
+    if (!force && !AppState.costCatalogData) {
+      const warmCost = this.loadCostCatalogSnapshot();
+      if (warmCost) {
+        AppState.costCatalogData = warmCost;
+      }
     }
     AppState.isLoadingCostCatalog = true;
     try {
@@ -632,7 +690,13 @@ const AppAPI = {
         throw new Error(res.error || `HTTP ${resp.status}: Failed to load cost catalog`);
       }
       AppState.costCatalogData = res;
+      this.saveCostCatalogSnapshot(res);
       return res;
+    } catch (err) {
+      if (!force && AppState.costCatalogData) {
+        return AppState.costCatalogData;
+      }
+      throw err;
     } finally {
       AppState.isLoadingCostCatalog = false;
     }

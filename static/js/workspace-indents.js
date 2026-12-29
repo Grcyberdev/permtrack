@@ -9,6 +9,7 @@ const WorkspaceIndents = {
   _cachedGroups: null,
   _displayLimit: 100,
   _lastScopeKey: null,
+  _lastPermitKeys: [],
 
   parseDateSortKey(dateStr) {
     if (!dateStr) return '00000000';
@@ -353,6 +354,7 @@ const WorkspaceIndents = {
     }
 
     const filtered = this.getFilteredGroups(data);
+    this._lastPermitKeys = filtered.map(g => g.key);
     const totalEqCases = filtered.reduce((acc, g) => acc + g.totalEqCases, 0);
     const totalMRP = filtered.reduce((acc, g) => acc + g.totalMRP, 0);
 

@@ -61,6 +61,7 @@
     if (authState === 'authed') {
       await refreshCurrentHorizon();
       AppAPI.prefetchTruckEndorsements();
+      AppAPI.prefetchCostCatalog();
       return;
     }
 
@@ -131,6 +132,10 @@
       }
       renderHeaderHorizonBar(warm.data.horizon);
       updatePortalFreshnessUI(warm.data);
+      if (typeof AppAPI.loadCostCatalogSnapshot === 'function') {
+        const warmCost = AppAPI.loadCostCatalogSnapshot();
+        if (warmCost) AppState.costCatalogData = warmCost;
+      }
       if (AppState.activeWorkspace === 'trucks' && typeof AppAPI.loadTrucksSnapshot === 'function') {
         const warmTrucks = AppAPI.loadTrucksSnapshot();
         if (warmTrucks) AppState.trucksData = warmTrucks;
@@ -384,6 +389,7 @@
       AppUtils.showToast('Terminal session authorized', 'success');
       await refreshCurrentHorizon();
       AppAPI.prefetchTruckEndorsements();
+      AppAPI.prefetchCostCatalog();
     } catch (err) {
       if (errEl) errEl.innerText = err.message || 'Login failed';
     } finally {
@@ -1864,13 +1870,88 @@
     openDrawer(true);
   };
 
+  function getDrawerStepContext() {
+    const type = AppState.drawerType;
+    const item = AppState.drawerItem;
+    if (!type || !item) return null;
+
+    if (type === 'truck' && typeof WorkspaceTrucks !== 'undefined') {
+      const ids = WorkspaceTrucks._drawerOrderedIds || [];
+      const idx = ids.indexOf(item.id);
+      return idx >= 0 && ids.length > 1 ? { type, list: ids, idx } : null;
+    }
+    if (type === 'brand' && typeof WorkspaceProducts !== 'undefined') {
+      const list = (WorkspaceProducts._lastBrandKeys && WorkspaceProducts._lastBrandKeys.length)
+        ? WorkspaceProducts._lastBrandKeys
+        : ((AppState.movementData && AppState.movementData.brands_full) || []).map(b => b.name);
+      const idx = list.indexOf(item.name);
+      return idx >= 0 && list.length > 1 ? { type, list, idx } : null;
+    }
+    if (type === 'cost_sku' && typeof WorkspaceProducts !== 'undefined') {
+      const list = (WorkspaceProducts._lastCostKeys && WorkspaceProducts._lastCostKeys.length)
+        ? WorkspaceProducts._lastCostKeys
+        : ((AppState.costCatalogData && AppState.costCatalogData.items) || []).map(c => c.sku_key);
+      const idx = list.indexOf(item.sku_key);
+      return idx >= 0 && list.length > 1 ? { type, list, idx } : null;
+    }
+    if (type === 'permit' && typeof WorkspaceIndents !== 'undefined') {
+      const list = (WorkspaceIndents._lastPermitKeys && WorkspaceIndents._lastPermitKeys.length)
+        ? WorkspaceIndents._lastPermitKeys
+        : [];
+      const idx = list.indexOf(item.key);
+      return idx >= 0 && list.length > 1 ? { type, list, idx } : null;
+    }
+    if (type === 'party' && typeof WorkspaceParties !== 'undefined') {
+      const list = (WorkspaceParties._lastPartyKeys && WorkspaceParties._lastPartyKeys.length)
+        ? WorkspaceParties._lastPartyKeys
+        : ((AppState.movementData && AppState.movementData.parties_full) || []).map(p => p.name);
+      const idx = list.indexOf(item.name);
+      return idx >= 0 && list.length > 1 ? { type, list, idx } : null;
+    }
+    return null;
+  }
+
+  function updateDrawerNavControls(open) {
+    const navControls = document.getElementById('drawer-nav-controls');
+    const prevBtn = document.getElementById('drawer-prev-btn');
+    const nextBtn = document.getElementById('drawer-next-btn');
+    const posEl = document.getElementById('drawer-nav-pos');
+    if (!navControls) return;
+
+    const ctx = open ? getDrawerStepContext() : null;
+    if (!ctx) {
+      navControls.style.display = 'none';
+      return;
+    }
+    navControls.style.display = 'inline-flex';
+    if (posEl) posEl.textContent = `${ctx.idx + 1}/${ctx.list.length}`;
+    if (prevBtn) prevBtn.disabled = ctx.idx <= 0;
+    if (nextBtn) nextBtn.disabled = ctx.idx >= ctx.list.length - 1;
+  }
+
+  window.stepActiveDrawer = function(dir) {
+    const ctx = getDrawerStepContext();
+    if (!ctx) return;
+    const nextIdx = ctx.idx + dir;
+    if (nextIdx < 0 || nextIdx >= ctx.list.length) return;
+    const nextId = ctx.list[nextIdx];
+    if (ctx.type === 'truck' && typeof WorkspaceTrucks !== 'undefined') {
+      WorkspaceTrucks.openDrawerById(nextId, true);
+    } else if (ctx.type === 'brand') {
+      window.inspectBrand(nextId);
+    } else if (ctx.type === 'cost_sku' && typeof WorkspaceProducts !== 'undefined') {
+      WorkspaceProducts.inspectCostSku(nextId);
+    } else if (ctx.type === 'permit') {
+      window.inspectPermit(nextId);
+    } else if (ctx.type === 'party') {
+      window.inspectParty(nextId);
+    }
+  };
+
   window.openDrawer = function(open) {
     const backdrop = document.getElementById('drawer-backdrop');
     const drawer = document.getElementById('slide-drawer');
-    const navControls = document.getElementById('drawer-nav-controls');
-    if (navControls) {
-      navControls.style.display = (open && AppState.drawerType === 'truck') ? 'inline-flex' : 'none';
-    }
+    updateDrawerNavControls(open);
     if (backdrop && drawer) {
       backdrop.classList.toggle('open', open);
       drawer.classList.toggle('open', open);
@@ -1933,6 +2014,338 @@
 
   window.closeAllDrawers = function() {
     window.openDrawer(false);
+  };
+
+  // =========================================================================
+  // GLOBAL COMMAND & INSTANT PRICE LOOKUP PALETTE (⌘K / Ctrl+K)
+  // =========================================================================
+  let cmdPaletteItems = [];
+  let cmdPaletteActiveIdx = 0;
+  let cmdPaletteBound = false;
+
+  function buildCommandPaletteItems(rawQuery) {
+    const q = (rawQuery || '').trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const matchesAll = (hay) => tokens.every(t => hay.includes(t));
+    const results = [];
+
+    const quickNav = [
+      { id: 'nav-costing', group: 'Quick Jump', title: 'Costing & Rates Master Sheet', sub: 'Search Bond Basic, Excise Taxes & Retail MRP', badge: 'C', kind: 'nav', ws: 'products', subView: 'costing' },
+      { id: 'nav-pulse', group: 'Quick Jump', title: 'Overview Dashboard', sub: 'Daily / Monthly sales, bottlenecks & category mix', badge: '1', kind: 'nav', ws: 'pulse' },
+      { id: 'nav-products', group: 'Quick Jump', title: 'Products: Brand & SKU Matrix', sub: 'Brand movement, pack breakdown & velocity', badge: '2', kind: 'nav', ws: 'products', subView: 'brands' },
+      { id: 'nav-indents', group: 'Quick Jump', title: 'Indents & Dispatch Ledger', sub: 'Transit passes, pending permits & pick-list', badge: '3', kind: 'nav', ws: 'indents' },
+      { id: 'nav-parties', group: 'Quick Jump', title: 'Retailers Intelligence', sub: 'Shop volumes, cadence & order counts', badge: '4', kind: 'nav', ws: 'parties' },
+      { id: 'nav-godown', group: 'Quick Jump', title: 'Godown Reconciliation', sub: 'Physical gate count vs portal variance', badge: '5', kind: 'nav', ws: 'godown' },
+      { id: 'nav-trucks', group: 'Quick Jump', title: 'Trucks & Live Yard', sub: 'Inbound endorsements, bays & status board', badge: '6', kind: 'nav', ws: 'trucks' },
+      { id: 'act-theme', group: 'Actions', title: `Switch to ${AppState.theme === 'dark' ? 'Light' : 'Dark'} Theme`, sub: 'Toggle Obsidian Reserve / Warm Alabaster', badge: 'Theme', kind: 'action', action: 'theme' },
+      { id: 'act-refresh', group: 'Actions', title: 'Refresh Portal Data', sub: 'Reload latest movement & yard updates', badge: 'R', kind: 'action', action: 'refresh' },
+      { id: 'act-wa', group: 'Actions', title: 'Copy WhatsApp Executive Digest', sub: 'Copy current period summary for WhatsApp', badge: 'Copy', kind: 'action', action: 'wa' }
+    ];
+
+    if (!tokens.length) {
+      quickNav.forEach(item => results.push(item));
+      const costItems = (AppState.costCatalogData && AppState.costCatalogData.items) || [];
+      const topCosts = [...costItems]
+        .sort((a, b) => Number(b.volume_30d_cases || 0) - Number(a.volume_30d_cases || 0))
+        .slice(0, 6);
+      topCosts.forEach(it => {
+        results.push({
+          id: `cost-${it.sku_key}`,
+          group: 'Top SKU Cost Prices (30d)',
+          title: it.product_name,
+          sub: `${it.pack_size || it.size_ml}${it.brand_code ? ` • #${it.brand_code}` : ''} • ${it.category}`,
+          pricePrimary: `Basic ₹${AppUtils.formatNumber(it.basic_per_bottle || 0, 2)}/btl`,
+          priceSecondary: `₹${AppUtils.formatNumber(it.basic_per_case || 0, 0)}/cs · MRP ₹${AppUtils.formatNumber(it.mrp_per_bottle || 0, 0)}`,
+          kind: 'cost',
+          skuKey: it.sku_key
+        });
+      });
+      return results;
+    }
+
+    // 1. SKU Cost Prices
+    const costItems = (AppState.costCatalogData && AppState.costCatalogData.items) || [];
+    const matchedCosts = [];
+    for (let i = 0; i < costItems.length; i++) {
+      const it = costItems[i];
+      const hay = `${it.product_name || ''} ${it.canonical_brand || ''} ${it.brand_code || ''} ${it.pack_size || ''} ${it.size_ml || ''} ${it.category || ''} ${it.excise_category || ''}`.toLowerCase();
+      if (matchesAll(hay)) {
+        matchedCosts.push(it);
+      }
+    }
+    matchedCosts
+      .sort((a, b) => Number(b.volume_30d_cases || 0) - Number(a.volume_30d_cases || 0))
+      .slice(0, 8)
+      .forEach(it => {
+        results.push({
+          id: `cost-${it.sku_key}`,
+          group: `SKU Cost Prices (${matchedCosts.length} match${matchedCosts.length === 1 ? '' : 'es'})`,
+          title: it.product_name,
+          sub: `${it.pack_size || it.size_ml}${it.brand_code ? ` • #${it.brand_code}` : ''} • ${it.category}`,
+          pricePrimary: `Basic ₹${AppUtils.formatNumber(it.basic_per_bottle || 0, 2)}/btl`,
+          priceSecondary: `₹${AppUtils.formatNumber(it.basic_per_case || 0, 0)}/cs · MRP ₹${AppUtils.formatNumber(it.mrp_per_bottle || 0, 0)}`,
+          kind: 'cost',
+          skuKey: it.sku_key
+        });
+      });
+
+    if (matchedCosts.length > 0) {
+      results.push({
+        id: 'cost-view-all',
+        group: `SKU Cost Prices (${matchedCosts.length} match${matchedCosts.length === 1 ? '' : 'es'})`,
+        title: `Open all ${matchedCosts.length} matching SKUs in Costing & Rates`,
+        sub: `Filter Costing Master Sheet by "${rawQuery.trim()}"`,
+        badge: 'Costing →',
+        kind: 'open-cost-search',
+        query: rawQuery.trim()
+      });
+    }
+
+    // 2. Brands in current horizon
+    const brands = (AppState.movementData && AppState.movementData.brands_full) || [];
+    const matchedBrands = brands.filter(b => {
+      const hay = `${b.name || ''} ${b.category || ''} ${Array.isArray(b.raw_names) ? b.raw_names.join(' ') : ''}`.toLowerCase();
+      return matchesAll(hay);
+    }).slice(0, 5);
+    matchedBrands.forEach(b => {
+      results.push({
+        id: `brand-${b.name}`,
+        group: 'Brands (Current Horizon)',
+        title: b.name,
+        sub: `${b.category} • ${b.share_pct}% share${b.has_cost && b.avg_basic_per_bottle > 0 ? ` • Basic ₹${AppUtils.formatNumber(b.avg_basic_per_bottle, 2)}/btl` : ''}`,
+        pricePrimary: `${AppUtils.formatNumber(b.dispatched_cases)} cs`,
+        priceSecondary: AppUtils.formatCurrencyINR(b.total_mrp, true),
+        kind: 'brand',
+        name: b.name
+      });
+    });
+
+    // 3. Retailers in current horizon
+    const parties = (AppState.movementData && AppState.movementData.parties_full) || [];
+    const matchedParties = parties.filter(p => {
+      const hay = `${p.name || ''} ${p.district || ''}`.toLowerCase();
+      return matchesAll(hay);
+    }).slice(0, 5);
+    matchedParties.forEach(p => {
+      results.push({
+        id: `party-${p.name}`,
+        group: 'Retailers (Current Horizon)',
+        title: p.name,
+        sub: `${p.district || 'Assam'} • ${p.monthly_orders || p.indent_count || 0} orders`,
+        pricePrimary: `${AppUtils.formatNumber(p.dispatched_cases)} cs`,
+        priceSecondary: AppUtils.formatCurrencyINR(p.mrp, true),
+        kind: 'party',
+        name: p.name
+      });
+    });
+
+    // 4. Live Fleet Trucks
+    const trucks = (AppState.trucksData && AppState.trucksData.trucks) || [];
+    const matchedTrucks = trucks.filter(t => {
+      const hay = `${t.truck_number || ''} ${t.supplier || ''} ${t.liquor_types || ''} ${t.permit_number || ''} ${t.pass_number || ''} ${t.status || ''}`.toLowerCase();
+      return matchesAll(hay);
+    }).slice(0, 4);
+    matchedTrucks.forEach(t => {
+      results.push({
+        id: `truck-${t.id}`,
+        group: 'Live Fleet Trucks',
+        title: `${t.truck_number} (${t.supplier})`,
+        sub: `${t.status} • ${t.liquor_types || t.endorsement_date || ''}`,
+        pricePrimary: `${AppUtils.formatInteger(t.total_quantity || 0)} cs`,
+        priceSecondary: t.endorsement_date || '',
+        kind: 'truck',
+        truckId: t.id
+      });
+    });
+
+    // 5. Matching Workspaces & Actions
+    quickNav.forEach(item => {
+      const hay = `${item.title} ${item.sub}`.toLowerCase();
+      if (matchesAll(hay)) results.push(item);
+    });
+
+    return results;
+  }
+
+  function renderCommandPaletteResults(query) {
+    const resEl = document.getElementById('cmd-palette-results');
+    if (!resEl) return;
+
+    cmdPaletteItems = buildCommandPaletteItems(query);
+    if (cmdPaletteActiveIdx >= cmdPaletteItems.length) {
+      cmdPaletteActiveIdx = 0;
+    }
+
+    if (!cmdPaletteItems.length) {
+      resEl.innerHTML = `
+        <div class="cmd-palette-empty">
+          <div style="font-weight:700;color:var(--text-primary);margin-bottom:4px;">No matches for "${AppUtils.escapeHtml(query)}"</div>
+          <div style="font-size:0.78rem;color:var(--text-muted);">Try a brand name, pack ml (e.g. 750, 180), brand code, retailer, or truck plate.</div>
+        </div>
+      `;
+      return;
+    }
+
+    let html = '';
+    let lastGroup = null;
+    cmdPaletteItems.forEach((item, idx) => {
+      if (item.group !== lastGroup) {
+        lastGroup = item.group;
+        html += `<div class="cmd-palette-group-hdr">${AppUtils.escapeHtml(item.group)}</div>`;
+      }
+      const isAct = idx === cmdPaletteActiveIdx;
+      html += `
+        <div class="cmd-palette-item ${isAct ? 'is-active' : ''}" role="option" aria-selected="${isAct}" data-cmd-idx="${idx}">
+          <div class="cmd-item-main">
+            <div class="cmd-item-title">${AppUtils.escapeHtml(item.title)}</div>
+            <div class="cmd-item-sub">${AppUtils.escapeHtml(item.sub || '')}</div>
+          </div>
+          <div class="cmd-item-right num-tabular">
+            ${item.pricePrimary ? `
+              <div class="cmd-item-price-block">
+                <div class="cmd-item-price-main">${AppUtils.escapeHtml(item.pricePrimary)}</div>
+                ${item.priceSecondary ? `<div class="cmd-item-price-sub">${AppUtils.escapeHtml(item.priceSecondary)}</div>` : ''}
+              </div>
+            ` : (item.badge ? `<span class="cmd-item-badge">${AppUtils.escapeHtml(item.badge)}</span>` : '')}
+            ${item.kind === 'cost' ? `<button type="button" class="cmd-copy-mini" data-cmd-copy="${AppUtils.escapeHtml(item.skuKey)}" title="Copy Basic & MRP brief">Copy</button>` : ''}
+          </div>
+        </div>
+      `;
+    });
+    resEl.innerHTML = html;
+  }
+
+  function executeCommandPaletteItem(item) {
+    if (!item) return;
+    window.closeCommandPalette();
+    if (item.kind === 'cost' && typeof WorkspaceProducts !== 'undefined') {
+      WorkspaceProducts.inspectCostSku(item.skuKey);
+    } else if (item.kind === 'open-cost-search') {
+      AppState.costSearchQuery = item.query || '';
+      AppState.costShowUnpriced = false;
+      AppState.productSubView = 'costing';
+      window.switchWorkspace('products');
+    } else if (item.kind === 'brand') {
+      window.inspectBrand(item.name);
+    } else if (item.kind === 'party') {
+      window.inspectParty(item.name);
+    } else if (item.kind === 'truck' && typeof WorkspaceTrucks !== 'undefined') {
+      WorkspaceTrucks.openDrawerById(item.truckId, true);
+    } else if (item.kind === 'nav') {
+      if (item.subView) AppState.productSubView = item.subView;
+      window.switchWorkspace(item.ws);
+      if (item.subView === 'costing') {
+        setTimeout(() => document.getElementById('cost-search-input')?.focus(), 80);
+      }
+    } else if (item.kind === 'action') {
+      if (item.action === 'theme') window.toggleTheme();
+      else if (item.action === 'refresh') window.refreshPortalData();
+      else if (item.action === 'wa' && typeof AppExports !== 'undefined') AppExports.generateWhatsAppDigest();
+    }
+  }
+
+  function bindCommandPaletteEvents() {
+    if (cmdPaletteBound) return;
+    const dlg = document.getElementById('command-palette-dialog');
+    const inp = document.getElementById('cmd-palette-input');
+    const resEl = document.getElementById('cmd-palette-results');
+    if (!dlg || !inp || !resEl) return;
+    cmdPaletteBound = true;
+
+    inp.addEventListener('input', () => {
+      cmdPaletteActiveIdx = 0;
+      renderCommandPaletteResults(inp.value);
+    });
+
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (cmdPaletteItems.length) {
+          cmdPaletteActiveIdx = (cmdPaletteActiveIdx + 1) % cmdPaletteItems.length;
+          renderCommandPaletteResults(inp.value);
+          resEl.querySelector('.cmd-palette-item.is-active')?.scrollIntoView({ block: 'nearest' });
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (cmdPaletteItems.length) {
+          cmdPaletteActiveIdx = (cmdPaletteActiveIdx - 1 + cmdPaletteItems.length) % cmdPaletteItems.length;
+          renderCommandPaletteResults(inp.value);
+          resEl.querySelector('.cmd-palette-item.is-active')?.scrollIntoView({ block: 'nearest' });
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (cmdPaletteItems[cmdPaletteActiveIdx]) {
+          executeCommandPaletteItem(cmdPaletteItems[cmdPaletteActiveIdx]);
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        window.closeCommandPalette();
+      }
+    });
+
+    resEl.addEventListener('click', (e) => {
+      const copyBtn = e.target.closest('[data-cmd-copy]');
+      if (copyBtn) {
+        e.stopPropagation();
+        if (typeof WorkspaceProducts !== 'undefined') {
+          WorkspaceProducts.copyCostSummary(copyBtn.dataset.cmdCopy);
+        }
+        return;
+      }
+      const row = e.target.closest('[data-cmd-idx]');
+      if (!row) return;
+      const idx = parseInt(row.dataset.cmdIdx, 10);
+      if (!isNaN(idx) && cmdPaletteItems[idx]) {
+        executeCommandPaletteItem(cmdPaletteItems[idx]);
+      }
+    });
+
+    resEl.addEventListener('mousemove', (e) => {
+      const row = e.target.closest('[data-cmd-idx]');
+      if (!row) return;
+      const idx = parseInt(row.dataset.cmdIdx, 10);
+      if (!isNaN(idx) && idx !== cmdPaletteActiveIdx) {
+        cmdPaletteActiveIdx = idx;
+        resEl.querySelectorAll('.cmd-palette-item').forEach((el, i) => {
+          const act = i === cmdPaletteActiveIdx;
+          el.classList.toggle('is-active', act);
+          el.setAttribute('aria-selected', String(act));
+        });
+      }
+    });
+  }
+
+  window.openCommandPalette = function() {
+    if (!AppState.isAuthenticated) return;
+    const dlg = document.getElementById('command-palette-dialog');
+    const inp = document.getElementById('cmd-palette-input');
+    if (!dlg || !inp) return;
+    bindCommandPaletteEvents();
+
+    inp.value = '';
+    cmdPaletteActiveIdx = 0;
+    renderCommandPaletteResults('');
+
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+    requestAnimationFrame(() => inp.focus());
+
+    if (!AppState.costCatalogData && typeof AppAPI !== 'undefined' && AppAPI.fetchCostCatalog) {
+      AppAPI.fetchCostCatalog(false).then(() => {
+        if (dlg.open) renderCommandPaletteResults(inp.value);
+      }).catch(() => {});
+    }
+  };
+
+  window.closeCommandPalette = function() {
+    const dlg = document.getElementById('command-palette-dialog');
+    if (dlg && dlg.open) {
+      if (typeof dlg.close === 'function') dlg.close();
+      else dlg.removeAttribute('open');
+    }
   };
 
   window.openShortcutsModal = function() {
@@ -2094,6 +2507,10 @@
             text += `_Generated via PermTrack Enterprise Terminal_`;
             AppUtils.copyToClipboard(text, 'Brand brief copied to clipboard');
           }
+        } else if (action === 'drawer-step-prev') {
+          window.stepActiveDrawer(-1);
+        } else if (action === 'drawer-step-next') {
+          window.stepActiveDrawer(1);
         } else if (action.startsWith('truck-') || action === 'copy-truck-plate' || action === 'copy-truck-doc' || action === 'copy-truck-details') {
           if (typeof WorkspaceTrucks !== 'undefined' && WorkspaceTrucks.handleDrawerAction) {
             WorkspaceTrucks.handleDrawerAction(action, target, e);
@@ -2123,10 +2540,12 @@
     }
 
     window.addEventListener('keydown', (e) => {
-      // 1. Allow ⌘K or Ctrl+K anytime to focus active search
+      // 1. ⌘K or Ctrl+K opens Global Command & Price Lookup Palette from anywhere
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        focusActiveSearch();
+        const cmdDlg = document.getElementById('command-palette-dialog');
+        if (cmdDlg && cmdDlg.open) window.closeCommandPalette();
+        else window.openCommandPalette();
         return;
       }
 
@@ -2141,20 +2560,22 @@
         return;
       }
 
+      // Step through items with ← / → whenever ANY inspector drawer is open
+      const drawerOpen = document.getElementById('slide-drawer')?.classList.contains('open');
+      if (drawerOpen) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          window.stepActiveDrawer(-1);
+          return;
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          window.stepActiveDrawer(1);
+          return;
+        }
+      }
+
       // Trucks workspace specific shortcuts
       if (AppState.activeWorkspace === 'trucks' && typeof WorkspaceTrucks !== 'undefined') {
-        const drawerOpen = document.getElementById('slide-drawer')?.classList.contains('open');
-        if (drawerOpen && AppState.drawerType === 'truck') {
-          if (e.key === 'ArrowLeft') {
-            e.preventDefault();
-            WorkspaceTrucks.stepDrawerTruck(-1);
-            return;
-          } else if (e.key === 'ArrowRight') {
-            e.preventDefault();
-            WorkspaceTrucks.stepDrawerTruck(1);
-            return;
-          }
-        }
         if (e.key.toLowerCase() === 'n') {
           e.preventDefault();
           WorkspaceTrucks.openAddTruckModal();
@@ -2169,6 +2590,11 @@
       if (e.key === '/') {
         e.preventDefault();
         focusActiveSearch();
+      } else if (e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        AppState.productSubView = 'costing';
+        window.switchWorkspace('products');
+        setTimeout(() => document.getElementById('cost-search-input')?.focus(), 80);
       } else if (e.key === '?') {
         e.preventDefault();
         window.openShortcutsModal();
@@ -2189,6 +2615,7 @@
         const mapping = { '1': 'pulse', '2': 'products', '3': 'indents', '4': 'parties', '5': 'godown', '6': 'trucks' };
         window.switchWorkspace(mapping[e.key]);
       } else if (e.key === 'Escape') {
+        window.closeCommandPalette();
         window.openDrawer(false);
         window.closePeriodPicker();
         window.closeDateRangeModal();

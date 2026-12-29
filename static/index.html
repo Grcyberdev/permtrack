@@ -19,7 +19,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="/static/css/style.css?v=20261229_01">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261229_02">
 </head>
 <body>
   <div id="top-loading-bar" class="top-loading-bar" aria-hidden="true"></div>
@@ -119,6 +119,12 @@
       <button id="theme-toggle-btn" class="theme-toggle-btn" onclick="toggleTheme()" title="Switch Light/Dark Theme">
       </button>
 
+      <!-- Global Command & Price Lookup Trigger (Desktop) -->
+      <button type="button" class="action-btn cmd-palette-trigger-btn" id="cmd-palette-trigger-btn" onclick="openCommandPalette()" title="Quick Search Brands, SKU Cost Prices, Retailers & Trucks (⌘K)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <kbd class="cmd-trigger-kbd">⌘K</kbd>
+      </button>
+
       <!-- Keyboard Shortcuts Help -->
       <button class="action-btn" id="shortcuts-btn" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)" style="padding:6px 9px;font-family:var(--font-mono);font-size:0.775rem;font-weight:700;">?</button>
 
@@ -207,8 +213,9 @@
         <div id="drawer-subtitle" class="drawer-subtitle">Assam Excise Terminal Inspector</div>
       </div>
       <div id="drawer-nav-controls" class="drawer-nav-controls" style="display:none;">
-        <button type="button" id="drawer-prev-btn" class="drawer-step-btn" data-action="truck-drawer-prev" title="Previous truck (←)" aria-label="Previous truck">‹</button>
-        <button type="button" id="drawer-next-btn" class="drawer-step-btn" data-action="truck-drawer-next" title="Next truck (→)" aria-label="Next truck">›</button>
+        <span id="drawer-nav-pos" class="drawer-nav-pos num-tabular"></span>
+        <button type="button" id="drawer-prev-btn" class="drawer-step-btn" data-action="drawer-step-prev" title="Previous item (←)" aria-label="Previous item">‹</button>
+        <button type="button" id="drawer-next-btn" class="drawer-step-btn" data-action="drawer-step-next" title="Next item (→)" aria-label="Next item">›</button>
       </div>
       <button class="drawer-close-btn" onclick="openDrawer(false)" aria-label="Close Inspector">✕</button>
     </div>
@@ -329,8 +336,20 @@
       <div style="padding:1.25rem;">
         <div class="shortcuts-grid">
           <div class="shortcut-row">
-            <span class="shortcut-desc">Focus Active Search</span>
-            <span class="shortcut-keys"><kbd class="shortcut-key">/</kbd> <span style="font-size:0.75rem;color:var(--text-muted);">or</span> <kbd class="shortcut-key">⌘K</kbd></span>
+            <span class="shortcut-desc">Global Command &amp; Price Lookup</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">⌘K</kbd> <span style="font-size:0.75rem;color:var(--text-muted);">/</span> <kbd class="shortcut-key">Ctrl+K</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Focus Active Tab Search</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">/</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Jump to SKU Costing &amp; Rates</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">C</kbd></span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc">Step Prev / Next in Inspector Drawer</span>
+            <span class="shortcut-keys"><kbd class="shortcut-key">←</kbd> <kbd class="shortcut-key">→</kbd></span>
           </div>
           <div class="shortcut-row">
             <span class="shortcut-desc">Step Horizon Back / Forward</span>
@@ -421,6 +440,36 @@
     </div>
   </dialog>
 
+  <!-- Global Command & Price Lookup Palette (⌘K) -->
+  <dialog id="command-palette-dialog" class="native-modal-dialog command-palette-dialog" aria-labelledby="cmd-palette-title" closedby="any">
+    <div class="cmd-palette-shell">
+      <div class="cmd-palette-input-row">
+        <svg class="cmd-palette-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+        </svg>
+        <input
+          type="search"
+          id="cmd-palette-input"
+          class="cmd-palette-input"
+          autocomplete="off"
+          autocorrect="off"
+          spellcheck="false"
+          placeholder="Search SKU cost prices (e.g. royal 750), brands, retailers, trucks, or jump to tab..."
+          aria-label="Global Command and Price Lookup"
+        />
+        <span id="cmd-palette-title" class="sr-only">Global Command and Price Lookup</span>
+        <kbd class="shortcut-key">Esc</kbd>
+      </div>
+      <div id="cmd-palette-results" class="cmd-palette-results" role="listbox" aria-label="Search results"></div>
+      <div class="cmd-palette-footer">
+        <span><kbd class="shortcut-key">↑</kbd> <kbd class="shortcut-key">↓</kbd> Navigate</span>
+        <span><kbd class="shortcut-key">↵</kbd> Open</span>
+        <span><kbd class="shortcut-key">C</kbd> Costing Tab</span>
+        <span><kbd class="shortcut-key">/</kbd> Local Filter</span>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Authentication Modal Overlay -->
   <div id="auth-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);backdrop-filter:blur(8px);z-index:200;align-items:center;justify-content:center;padding:1rem;">
     <div class="modal-dialog-surface" style="max-width:380px;width:100%;">
@@ -462,18 +511,18 @@
   <div id="toast-container" class="toast-container"></div>
 
   <!-- Modular Frontend Architecture Scripts (deferred so HTML/CSS paint immediately without blocking) -->
-  <script defer src="/static/js/state.js?v=20261229_01"></script>
-  <script defer src="/static/js/utils.js?v=20261229_01"></script>
-  <script defer src="/static/js/api.js?v=20261229_01"></script>
-  <script defer src="/static/js/components.js?v=20261229_01"></script>
-  <script defer src="/static/js/workspace-pulse.js?v=20261229_01"></script>
-  <script defer src="/static/js/workspace-products.js?v=20261229_01"></script>
-  <script defer src="/static/js/workspace-indents.js?v=20261229_01"></script>
-  <script defer src="/static/js/workspace-parties.js?v=20261229_01"></script>
-  <script defer src="/static/js/workspace-godown.js?v=20261229_01"></script>
-  <script defer src="/static/js/workspace-trucks.js?v=20261229_01"></script>
-  <script defer src="/static/js/exports.js?v=20261229_01"></script>
-  <script defer src="/static/js/app.js?v=20261229_01"></script>
+  <script defer src="/static/js/state.js?v=20261229_02"></script>
+  <script defer src="/static/js/utils.js?v=20261229_02"></script>
+  <script defer src="/static/js/api.js?v=20261229_02"></script>
+  <script defer src="/static/js/components.js?v=20261229_02"></script>
+  <script defer src="/static/js/workspace-pulse.js?v=20261229_02"></script>
+  <script defer src="/static/js/workspace-products.js?v=20261229_02"></script>
+  <script defer src="/static/js/workspace-indents.js?v=20261229_02"></script>
+  <script defer src="/static/js/workspace-parties.js?v=20261229_02"></script>
+  <script defer src="/static/js/workspace-godown.js?v=20261229_02"></script>
+  <script defer src="/static/js/workspace-trucks.js?v=20261229_02"></script>
+  <script defer src="/static/js/exports.js?v=20261229_02"></script>
+  <script defer src="/static/js/app.js?v=20261229_02"></script>
 
 </body>
 </html>

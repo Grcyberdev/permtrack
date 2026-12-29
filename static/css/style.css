@@ -9597,3 +9597,301 @@ dialog.native-modal-dialog::backdrop {
     animation: none;
   }
 }
+
+/* ==========================================================================
+   DESKTOP POWER-USER POLISH: GLOBAL ⌘K PALETTE, STICKY TABLES & LAPTOP DENSITY
+   ========================================================================== */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.cmd-palette-trigger-btn {
+  padding: 5px 8px;
+  gap: 5px;
+  font-size: 0.74rem;
+}
+
+.cmd-trigger-kbd {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+.drawer-nav-pos {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.brand-desk-cost-sub {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  margin-top: 2px;
+  font-weight: 500;
+}
+
+.brand-desk-cost-sub strong {
+  color: var(--accent-amber);
+  font-weight: 700;
+}
+
+/* Global Command & Price Lookup Palette Dialog (⌘K) */
+dialog.command-palette-dialog {
+  max-width: 660px;
+  width: min(94vw, 660px);
+  margin-top: min(10dvh, 88px);
+  margin-bottom: auto;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.cmd-palette-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: min(74dvh, 620px);
+}
+
+.cmd-palette-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+}
+
+.cmd-palette-icon {
+  color: var(--accent-amber);
+  flex-shrink: 0;
+}
+
+.cmd-palette-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-size: 0.95rem;
+  font-weight: 500;
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.cmd-palette-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.cmd-palette-input::placeholder {
+  color: var(--text-muted);
+}
+
+.cmd-palette-results {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.4rem 0.5rem 0.65rem 0.5rem;
+  overscroll-behavior: contain;
+}
+
+.cmd-palette-group-hdr {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding: 0.55rem 0.6rem 0.3rem 0.6rem;
+}
+
+.cmd-palette-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 90ms ease, border-color 90ms ease;
+}
+
+.cmd-palette-item.is-active {
+  background: var(--bg-elevated);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.cmd-item-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.cmd-item-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmd-item-sub {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+
+.cmd-item-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  text-align: right;
+}
+
+.cmd-item-price-main {
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: var(--accent-amber);
+  white-space: nowrap;
+}
+
+.cmd-item-price-sub {
+  font-size: 0.7rem;
+  color: var(--status-success);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cmd-item-badge {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.cmd-copy-mini {
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cmd-copy-mini:hover {
+  border-color: var(--accent-amber);
+  color: var(--accent-amber);
+}
+
+.cmd-palette-empty {
+  padding: 2.25rem 1rem;
+  text-align: center;
+}
+
+.cmd-palette-footer {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 1rem;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.cmd-palette-footer > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Desktop-Only Sticky Totals Footer, Pinned Columns & Laptop Density */
+@media (min-width: 769px) {
+  .data-table tfoot td {
+    position: sticky;
+    bottom: 0;
+    z-index: 9;
+    background: var(--bg-elevated);
+    box-shadow: 0 -2px 8px -2px rgba(0, 0, 0, 0.22);
+  }
+
+  .data-table .col-sticky {
+    position: sticky;
+    left: 0;
+    z-index: 5;
+    background: var(--bg-surface);
+    box-shadow: 4px 0 8px -4px rgba(0, 0, 0, 0.18);
+  }
+
+  .data-table thead th.col-sticky {
+    z-index: 15;
+    background: var(--bg-surface);
+  }
+
+  .data-table tbody tr:hover td.col-sticky,
+  .data-table tbody tr.row-expanded td.col-sticky {
+    background: var(--bg-elevated);
+  }
+
+  .cost-master-table .cost-brand-cell {
+    max-width: 280px;
+    white-space: normal;
+  }
+}
+
+@media (min-width: 769px) and (max-width: 1440px) {
+  .cost-master-table thead th,
+  .cost-master-table td {
+    padding: 8px 8px;
+    font-size: 0.775rem;
+  }
+
+  .cost-master-table .cost-brand-cell {
+    max-width: 230px;
+  }
+
+  .cost-command-bar {
+    padding: 0.6rem 0.75rem;
+    gap: 0.5rem;
+  }
+
+  .cost-toolbar-controls .action-btn {
+    padding: 5px 9px;
+    font-size: 0.76rem;
+  }
+}
+
+@media (max-width: 768px) {
+  .cmd-palette-trigger-btn {
+    display: none !important;
+  }
+
+  dialog.command-palette-dialog {
+    margin-top: auto;
+    margin-bottom: 0;
+  }
+}

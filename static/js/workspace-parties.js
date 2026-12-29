@@ -4,6 +4,9 @@
  */
 const WorkspaceParties = {
   _debounceTimer: null,
+  _partyDisplayLimit: 100,
+  _partyLastScopeKey: null,
+  _lastPartyKeys: [],
 
   setSort(col) {
     if (AppState.partySortCol === col) {
@@ -130,7 +133,15 @@ const WorkspaceParties = {
     if (!resultsContainer) return;
 
     const parties = this.getFilteredParties(data);
+    this._lastPartyKeys = parties.map(p => p.name);
     const catFilter = AppState.categoryFilter || 'ALL';
+    const partyScopeKey = `${AppState.partySearchQuery || ''}|${catFilter}|${AppState.partySortCol || ''}|${AppState.partySortDir || ''}|${data && data.horizon ? data.horizon.label : ''}`;
+    if (this._partyLastScopeKey !== partyScopeKey) {
+      this._partyLastScopeKey = partyScopeKey;
+      this._partyDisplayLimit = 100;
+    }
+    const displayedParties = parties.slice(0, this._partyDisplayLimit || 100);
+    const remainingParties = parties.length - displayedParties.length;
     const totalCases = parties.reduce((acc, p) => acc + (p.filteredVolume || 0), 0);
     const totalMRP = parties.reduce((acc, p) => acc + (p.mrp || 0), 0);
     const totalPending = parties.reduce((acc, p) => acc + (p.pending_cases || 0), 0);
@@ -150,7 +161,7 @@ const WorkspaceParties = {
     // Responsive Mobile Cards View (< 768px)
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${parties.length === 0 ? AppComponents.renderEmptyState('No retailers match your search', 'Try clearing your search query or switching category.', Boolean(AppState.partySearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))) : parties.map(p => {
+        ${parties.length === 0 ? AppComponents.renderEmptyState('No retailers match your search', 'Try clearing your search query or switching category.', Boolean(AppState.partySearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))) : displayedParties.map(p => {
           const tot = (p.dispatched_cases || 0) || 1;
           const beerPct = Math.round(((p.beer_cases || 0) / tot) * 100);
           const imflPct = Math.round(((p.imfl_cases || 0) / tot) * 100);
@@ -249,7 +260,7 @@ const WorkspaceParties = {
             <tbody>
               ${parties.length === 0 ? `
                 <tr><td colspan="10" style="padding:0;">${AppComponents.renderEmptyState('No retailers match your search', 'Try clearing your search query or switching category.', Boolean(AppState.partySearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL')))}</td></tr>
-              ` : parties.map((p, idx) => {
+              ` : displayedParties.map((p, idx) => {
                 const tot = (p.dispatched_cases || 0) || 1;
                 const beerPct = Math.round(((p.beer_cases || 0) / tot) * 100);
                 const imflPct = Math.round(((p.imfl_cases || 0) / tot) * 100);
@@ -334,7 +345,15 @@ const WorkspaceParties = {
       </div>
     `;
 
-    resultsContainer.innerHTML = mobileCardsHTML + tableHTML;
+    const partyLoadMoreHTML = remainingParties > 0 ? `
+      <div style="display:flex;align-items:center;justify-content:center;gap:0.65rem;flex-wrap:wrap;padding:0.85rem 1rem;margin-top:0.6rem;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);">
+        <span class="num-tabular" style="font-size:0.8rem;color:var(--text-muted);">Showing ${displayedParties.length} of ${parties.length} retailers</span>
+        <button type="button" class="action-btn" data-action="parties-show-more">Show Next ${Math.min(100, remainingParties)}</button>
+        <button type="button" class="action-btn" data-action="parties-show-all">Show All (${parties.length})</button>
+      </div>
+    ` : '';
+
+    resultsContainer.innerHTML = mobileCardsHTML + tableHTML + partyLoadMoreHTML;
   },
 
   attachDelegatedListeners(container) {
@@ -350,6 +369,12 @@ const WorkspaceParties = {
       if (action === 'inspect-party') {
         e.preventDefault();
         window.inspectParty(target.dataset.name);
+      } else if (action === 'parties-show-more') {
+        WorkspaceParties._partyDisplayLimit = (WorkspaceParties._partyDisplayLimit || 100) + 100;
+        WorkspaceParties.renderPartiesResults();
+      } else if (action === 'parties-show-all') {
+        WorkspaceParties._partyDisplayLimit = 100000;
+        WorkspaceParties.renderPartiesResults();
       } else if (action === 'sort') {
         WorkspaceParties.setSort(target.dataset.col);
       } else if (action === 'clear-search') {

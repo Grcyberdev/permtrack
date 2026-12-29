@@ -249,7 +249,7 @@ const WorkspaceGodown = {
           <table class="data-table">
             <thead>
               <tr>
-                <th>Date</th>
+                <th class="col-sticky">Date</th>
                 <th>Day</th>
                 <th>Status</th>
                 <th style="text-align:right;">Beer Cases</th>
@@ -273,7 +273,7 @@ const WorkspaceGodown = {
 
                 return `
                   <tr id="godown-row-${d.date_key}">
-                    <td class="num-tabular">
+                    <td class="num-tabular col-sticky">
                       <div style="font-weight:700;">${AppUtils.escapeHtml(d.date_str)}</div>
                       ${metaStr}
                       <div id="godown-note-${d.date_key}">

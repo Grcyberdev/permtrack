@@ -5,6 +5,10 @@
 const WorkspaceProducts = {
   expandedBrands: new Set(),
   _debounceTimer: null,
+  _brandDisplayLimit: 100,
+  _brandLastScopeKey: null,
+  _lastBrandKeys: [],
+  _lastCostKeys: [],
 
   setSort(col) {
     if (AppState.productSortCol === col) {
@@ -178,6 +182,14 @@ const WorkspaceProducts = {
     if (!resultsContainer) return;
 
     const brands = this.getFilteredBrands(data);
+    this._lastBrandKeys = brands.map(b => b.name);
+    const brandScopeKey = `${AppState.productSearchQuery || ''}|${AppState.categoryFilter || 'ALL'}|${AppState.productSortCol || ''}|${AppState.productSortDir || ''}|${data && data.horizon ? data.horizon.label : ''}`;
+    if (this._brandLastScopeKey !== brandScopeKey) {
+      this._brandLastScopeKey = brandScopeKey;
+      this._brandDisplayLimit = 100;
+    }
+    const displayedBrands = brands.slice(0, this._brandDisplayLimit || 100);
+    const remainingBrands = brands.length - displayedBrands.length;
     const isSingleDay = (AppState.horizonMode === 'day') || ((data.daily_series || []).length <= 1);
     const sampleWinDays = (brands.find(b => b.rolling_window_days > 0) || {}).rolling_window_days || 10;
 
@@ -203,8 +215,7 @@ const WorkspaceProducts = {
 
     const mobileCardsHTML = `
       <div class="mobile-cards-view">
-        ${costJumpBannerHTML}
-        ${brands.length === 0 ? AppComponents.renderEmptyState('No brands match your filters in this period', 'Try clearing your search, switching period, or checking Costing & Rates for all priced SKUs.', Boolean(AppState.productSearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))) : brands.map(b => {
+        ${brands.length === 0 ? AppComponents.renderEmptyState('No brands match your filters in this period', 'Try clearing your search, switching period, or checking Costing & Rates for all priced SKUs.', Boolean(AppState.productSearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL'))) : displayedBrands.map(b => {
           const isExp = this.expandedBrands.has(b.name);
           const barW = Math.max(4, Math.round(((b.dispatched_cases || 0) / maxDispatched) * 100));
           return `
@@ -305,7 +316,7 @@ const WorkspaceProducts = {
             <tbody>
               ${brands.length === 0 ? `
                 <tr><td colspan="11" style="padding:0;">${AppComponents.renderEmptyState('No brands match your filters', 'Try clearing your search query or switching category.', Boolean(AppState.productSearchQuery || (AppState.categoryFilter && AppState.categoryFilter !== 'ALL')))}</td></tr>
-              ` : brands.map((b, idx) => {
+              ` : displayedBrands.map((b, idx) => {
                 const isExp = this.expandedBrands.has(b.name);
                 const barW = Math.max(4, Math.round(((b.dispatched_cases || 0) / maxDispatched) * 100));
 
@@ -319,11 +330,14 @@ const WorkspaceProducts = {
                     <td class="num-tabular" style="color:var(--text-muted);font-size:0.75rem;">${idx + 1}</td>
                     <td style="font-weight:600;">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
-                          <a href="#" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}" class="table-entity-link">
-                            ${AppUtils.escapeHtml(b.name)}
-                          </a>
-                          ${((b.variant_breakdown && b.variant_breakdown.length) || b.variant_count || 1) > 1 ? `<span class="brand-variant-pill" title="Combines ${(b.variant_breakdown && b.variant_breakdown.length) || b.variant_count} Assam Excise portal variants">${(b.variant_breakdown && b.variant_breakdown.length) || b.variant_count} variants</span>` : ''}
+                        <div style="min-width:0;">
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
+                            <a href="#" data-action="inspect-brand" data-name="${AppUtils.escapeHtml(b.name)}" class="table-entity-link">
+                              ${AppUtils.escapeHtml(b.name)}
+                            </a>
+                            ${((b.variant_breakdown && b.variant_breakdown.length) || b.variant_count || 1) > 1 ? `<span class="brand-variant-pill" title="Combines ${(b.variant_breakdown && b.variant_breakdown.length) || b.variant_count} Assam Excise portal variants">${(b.variant_breakdown && b.variant_breakdown.length) || b.variant_count} variants</span>` : ''}
+                          </div>
+                          ${b.has_cost && b.avg_basic_per_bottle > 0 ? `<div class="brand-desk-cost-sub num-tabular">Basic <strong>₹${AppUtils.formatNumber(b.avg_basic_per_bottle, 2)}</strong>/btl${b.avg_mrp_per_bottle > 0 ? ` · MRP ₹${AppUtils.formatNumber(b.avg_mrp_per_bottle, 0)}` : ''}</div>` : ''}
                         </div>
                         <button class="action-btn" style="padding:1px 6px;font-size:0.7rem;flex-shrink:0;" data-action="view-brand-indents" data-brand="${AppUtils.escapeHtml(b.name)}" title="View indents containing this brand">
                           Indents →
@@ -388,7 +402,15 @@ const WorkspaceProducts = {
       </div>
     `;
 
-    resultsContainer.innerHTML = mobileCardsHTML + tableHTML;
+    const brandLoadMoreHTML = remainingBrands > 0 ? `
+      <div style="display:flex;align-items:center;justify-content:center;gap:0.65rem;flex-wrap:wrap;padding:0.85rem 1rem;margin-top:0.6rem;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:var(--radius-md);">
+        <span class="num-tabular" style="font-size:0.8rem;color:var(--text-muted);">Showing ${displayedBrands.length} of ${brands.length} brands</span>
+        <button type="button" class="action-btn" data-action="brands-show-more">Show Next ${Math.min(100, remainingBrands)}</button>
+        <button type="button" class="action-btn" data-action="brands-show-all">Show All (${brands.length})</button>
+      </div>
+    ` : '';
+
+    resultsContainer.innerHTML = (costJumpBannerHTML ? `<div style="margin-bottom:0.65rem;">${costJumpBannerHTML}</div>` : '') + mobileCardsHTML + tableHTML + brandLoadMoreHTML;
   },
 
   renderInlineBrandDetails(b, isMobile = false, colspan = 11) {
@@ -499,6 +521,7 @@ const WorkspaceProducts = {
                   <th style="text-align:right;">Dispatched</th>
                   <th style="text-align:right;">Pending</th>
                   <th style="text-align:right;">Loose Btls</th>
+                  <th style="text-align:right;">Basic / MRP</th>
                   <th style="text-align:right;">Total MRP</th>
                 </tr>
               </thead>
@@ -509,6 +532,9 @@ const WorkspaceProducts = {
                     <td class="cell-num" style="text-align:right;font-weight:600;">${AppUtils.formatNumber(info.cases)} cs</td>
                     <td class="cell-num" style="text-align:right;color:${(info.pending_cases || 0) > 0 ? 'var(--status-warning)' : 'var(--text-muted)'};font-weight:${(info.pending_cases || 0) > 0 ? '700' : '400'};">${(info.pending_cases || 0) > 0 ? AppUtils.formatNumber(info.pending_cases) + ' cs' : '—'}</td>
                     <td class="cell-num" style="text-align:right;color:var(--text-muted);">${AppUtils.formatInteger(info.bottles)}</td>
+                    <td class="cell-num" style="text-align:right;white-space:nowrap;">
+                      ${info.has_cost ? `<span style="color:var(--accent-amber);font-weight:700;">₹${AppUtils.formatNumber(info.basic_per_bottle, 2)}</span>${info.mrp_per_bottle > 0 ? ` <span style="color:var(--text-muted);">/ ₹${AppUtils.formatNumber(info.mrp_per_bottle, 0)}</span>` : ''}` : '<span style="color:var(--text-muted);">—</span>'}
+                    </td>
                     <td class="cell-num" style="text-align:right;color:var(--accent-amber);">${AppUtils.formatCurrencyINR(info.mrp)}</td>
                   </tr>
                 `).join('')}
@@ -758,6 +784,12 @@ const WorkspaceProducts = {
         AppState.productSubView = 'costing';
         if (typeof window.syncStateToUrlHash === 'function') window.syncStateToUrlHash();
         WorkspaceProducts.render();
+      } else if (action === 'brands-show-more') {
+        WorkspaceProducts._brandDisplayLimit = (WorkspaceProducts._brandDisplayLimit || 100) + 100;
+        WorkspaceProducts.renderBrandMatrixResults();
+      } else if (action === 'brands-show-all') {
+        WorkspaceProducts._brandDisplayLimit = 100000;
+        WorkspaceProducts.renderBrandMatrixResults();
       } else if (action === 'cost-show-more') {
         WorkspaceProducts._costDisplayLimit = (WorkspaceProducts._costDisplayLimit || 60) + 60;
         WorkspaceProducts.renderCostingResults();
@@ -1194,6 +1226,7 @@ const WorkspaceProducts = {
       return;
     }
 
+    this._lastCostKeys = filtered.map(it => it.sku_key);
     const scopeKey = `${catFilter}|${packFilter}|${q}|${sortCol}|${AppState.costSortDir}`;
     if (this._costLastScopeKey !== scopeKey) {
       this._costLastScopeKey = scopeKey;
@@ -1268,7 +1301,7 @@ const WorkspaceProducts = {
           <table class="data-table cost-master-table">
             <thead>
               <tr>
-                <th class="th-sortable" data-action="cost-sort" data-col="product_name">Brand &amp; Code ${this.renderCostSortInd('product_name')}</th>
+                <th class="th-sortable col-sticky" data-action="cost-sort" data-col="product_name">Brand &amp; Code ${this.renderCostSortInd('product_name')}</th>
                 <th>Pack</th>
                 <th class="th-sortable" style="text-align:right;" data-action="cost-sort" data-col="${basicKey}" title="Bond billing price (Basic ÷ bottles${isCase ? ' × BPC' : ''})">
                   Bond Basic (${isCase ? '/cs' : '/btl'}) ${this.renderCostSortInd(basicKey)}
@@ -1289,7 +1322,7 @@ const WorkspaceProducts = {
                 const marginVal = isCase ? (Number(it.retail_margin_per_bottle || 0) * bpc) : Number(it.retail_margin_per_bottle || 0);
                 return `
                   <tr class="clickable-row" data-action="cost-inspect" data-sku="${AppUtils.escapeHtml(it.sku_key)}">
-                    <td>
+                    <td class="col-sticky cost-brand-cell">
                       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                         ${it.brand_code ? `<span class="cost-code-pill num-tabular">${AppUtils.escapeHtml(it.brand_code)}</span>` : ''}
                         <span style="font-weight:700;color:var(--text-primary);">${AppUtils.escapeHtml(it.product_name)}</span>
