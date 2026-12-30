@@ -72,8 +72,23 @@ jobs:
           ORACLE_PROXY_HOST: ${{ secrets.ORACLE_PROXY_HOST }}
           ORACLE_PROXY_USER: ${{ secrets.ORACLE_PROXY_USER }}
           ORACLE_PROXY_SSH_KEY: ${{ secrets.ORACLE_PROXY_SSH_KEY }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
         run: |
+          if [ -z "$ORACLE_PROXY_HOST" ] && [ -n "$OCI_PRIVATE_KEY" ] && [ -n "$OCI_TENANCY_OCID" ]; then
+            python3 -c "import cryptography" 2>/dev/null || pip install --quiet cryptography
+            DISCOVERED_IP=$(python3 scripts/oci_proxy_provisioner.py --mode discover-ip 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)
+            if [ -n "$DISCOVERED_IP" ]; then
+              echo "::add-mask::$DISCOVERED_IP"
+              ORACLE_PROXY_HOST="$DISCOVERED_IP"
+              echo "🔎 Auto-discovered RUNNING Oracle Cloud Mumbai proxy instance."
+            fi
+          fi
           if [ -n "$ORACLE_PROXY_HOST" ] && [ -n "$ORACLE_PROXY_SSH_KEY" ]; then
+            echo "::add-mask::$ORACLE_PROXY_HOST"
             mkdir -p ~/.ssh && chmod 700 ~/.ssh
             printf '%s\n' "$ORACLE_PROXY_SSH_KEY" > ~/.ssh/oracle_proxy_id
             chmod 600 ~/.ssh/oracle_proxy_id
@@ -89,7 +104,7 @@ jobs:
               "${PROXY_USER}@${ORACLE_PROXY_HOST}"; then
               sleep 2
               if curl -k -s -L --connect-timeout 6 -m 12 --proxy socks5h://127.0.0.1:1080 "https://stateexcise.assam.gov.in/index.php/site/login" | grep -qiE "assam|excise|loginform|logincaptcha"; then
-                echo "✅ Oracle Cloud India SSH SOCKS5 tunnel verified (socks5://127.0.0.1:1080 -> ${ORACLE_PROXY_HOST})."
+                echo "✅ Oracle Cloud India SSH SOCKS5 tunnel verified (socks5://127.0.0.1:1080 -> Oracle Cloud Mumbai)."
                 echo "INDIAN_PROXY=socks5://127.0.0.1:1080" >> $GITHUB_ENV
                 echo "USE_INDIAN_PROXY=true" >> $GITHUB_ENV
                 echo "STATIC_INDIAN_PROXY=true" >> $GITHUB_ENV
@@ -100,7 +115,7 @@ jobs:
               echo "⚠️ Could not establish Oracle SSH tunnel; falling back to public Indian proxy discovery."
             fi
           else
-            echo "ℹ️ ORACLE_PROXY_HOST / ORACLE_PROXY_SSH_KEY not configured; using automatic Indian proxy discovery."
+            echo "ℹ️ Oracle Cloud static proxy not active yet; using automatic Indian proxy discovery."
           fi
 
       - name: Discover Verified Indian Proxy or Direct Connectivity

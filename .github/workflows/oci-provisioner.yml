@@ -1,0 +1,49 @@
+name: OCI Always Free Mumbai Proxy Provisioner
+
+on:
+  schedule:
+    # Runs every 15 minutes 24/7 (including overnight IST when Mumbai Free Tier capacity opens).
+    # Exits in ~5s once permtrack-proxy is created and RUNNING.
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: oci-always-free-provisioner
+  cancel-in-progress: false
+
+jobs:
+  snatch-free-slot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Lightweight OCI Signing Dependencies
+        run: |
+          pip install --quiet requests cryptography
+
+      - name: Attempt Always Free Mumbai VM Provisioning
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+        run: |
+          if [ -z "$OCI_PRIVATE_KEY" ] || [ -z "$OCI_TENANCY_OCID" ]; then
+            echo "ℹ️ OCI secrets not configured; skipping."
+            exit 0
+          fi
+          python3 scripts/oci_proxy_provisioner.py \
+            --mode provision \
+            --passes 2 \
+            --pass-delay 30 \
+            --allow-out-of-capacity
