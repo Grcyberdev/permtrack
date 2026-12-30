@@ -1822,6 +1822,7 @@ def capture_stockdispatch_form_schema(driver, config_dir):
             };
         """)
         if not schema or not schema.get("from_name") or not schema.get("to_name") or not schema.get("status_name"):
+            print(f"   ℹ️ stockdispatch form schema not savable (AJAX or unnamed inputs): {schema}")
             return None
         os.makedirs(config_dir, exist_ok=True)
         out_path = os.path.join(config_dir, FORM_SCHEMA_FILENAME)

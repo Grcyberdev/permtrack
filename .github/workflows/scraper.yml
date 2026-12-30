@@ -174,9 +174,7 @@ jobs:
         if: always()
         with:
           name: raw-shard-${{ matrix.bond }}
-          path: |
-            /tmp/shard_out/
-            debug_screenshots/
+          path: /tmp/shard_out/
           retention-days: 3
           if-no-files-found: ignore
 
@@ -243,49 +241,39 @@ jobs:
           touch /tmp/scrape_start_marker
           sleep 1
 
-          # Merge any updated SKU cost catalogs from IMFL/CS shards
+          # Merge any updated SKU cost catalogs from IMFL/CS shards (find recursively to be immune to artifact nesting)
           python3 - << 'PYEOF'
-          import os, sys
+          import glob, json, os, sys
           sys.path.insert(0, "scripts")
           import cost_catalog as cc
           base = cc.load_cost_catalog("config")
           merged_any = False
-          for b in ("IMFL", "CS"):
-              p = f"/tmp/shards/{b}/sku_cost_catalog_{b}.json"
-              if os.path.exists(p):
-                  tmp_dir = f"/tmp/shards/{b}"
-                  # Load directly via json and merge
-                  import json
-                  with open(p, "r", encoding="utf-8") as f:
-                      shard_cat = json.load(f) or {}
-                  cc.merge_catalogs(base, shard_cat)
-                  merged_any = True
+          for p in sorted(glob.glob("/tmp/shards/**/sku_cost_catalog_*.json", recursive=True)):
+              with open(p, "r", encoding="utf-8") as f:
+                  shard_cat = json.load(f) or {}
+              cc.merge_catalogs(base, shard_cat)
+              merged_any = True
           if merged_any:
               cc.save_cost_catalog("config", base)
               print(f"💰 Merged parallel SKU cost catalogs: {len(base.get('skus', {}))} SKUs.")
           PYEOF
-          for sf in /tmp/shards/CS/stockdispatch_form_schema.json /tmp/shards/IMFL/stockdispatch_form_schema.json; do
-            if [ -f "$sf" ]; then
-              cp -f "$sf" config/stockdispatch_form_schema.json
-              echo "🧠 Staged learned stockdispatch_form_schema.json for fast direct filtered POSTs."
-              break
-            fi
-          done
+          SCHEMA_FILE=$(find /tmp/shards -type f -name "stockdispatch_form_schema.json" 2>/dev/null | head -n 1 || true)
+          if [ -n "$SCHEMA_FILE" ] && [ -f "$SCHEMA_FILE" ]; then
+            cp -f "$SCHEMA_FILE" config/stockdispatch_form_schema.json
+            echo "🧠 Staged learned stockdispatch_form_schema.json for fast direct filtered POSTs."
+          fi
 
           if [ "$COST_ONLY" = "true" ]; then
             echo "💰 Cost-only harvest complete; skipping permit backup merge."
             exit 0
           fi
 
-          SHARDS=""
-          for f in /tmp/shards/IMFL/raw_IMFL.json /tmp/shards/CS/raw_CS.json; do
-            if [ -f "$f" ]; then
-              if [ -n "$SHARDS" ]; then SHARDS="${SHARDS},${f}"; else SHARDS="${f}"; fi
-            fi
-          done
+          SHARDS=$(find /tmp/shards -type f -name "raw_*.json" 2>/dev/null | sort | paste -sd, - || true)
+          echo "🔎 Discovered parallel shard files: ${SHARDS:-NONE}"
 
           if [ -z "$SHARDS" ]; then
             echo "❌ No parallel shard outputs found (both bond runners failed before export)."
+            find /tmp/shards -maxdepth 4 2>/dev/null || true
             exit 1
           fi
 
