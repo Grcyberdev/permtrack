@@ -2,10 +2,14 @@ name: OCI Always Free Mumbai Proxy Provisioner
 
 on:
   schedule:
-    # Runs every 15 minutes 24/7 (including overnight IST when Mumbai Free Tier capacity opens).
-    # Exits in ~5s once permtrack-proxy is created and RUNNING.
-    - cron: '*/15 * * * *'
+    # Runs every 5 minutes 24/7 entirely in the cloud (zero local Mac usage).
+    # Automatically verifies SSH SOCKS5 and disables itself once the Mumbai VM is live.
+    - cron: '*/5 * * * *'
   workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
 
 concurrency:
   group: oci-always-free-provisioner
@@ -14,7 +18,7 @@ concurrency:
 jobs:
   snatch-free-slot:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
 
     steps:
       - name: Checkout Code
@@ -44,6 +48,52 @@ jobs:
           fi
           python3 scripts/oci_proxy_provisioner.py \
             --mode provision \
-            --passes 2 \
-            --pass-delay 30 \
+            --passes 3 \
+            --pass-delay 55 \
+            --github-env \
             --allow-out-of-capacity
+
+      - name: Verify Oracle SSH SOCKS5 Tunnel & Auto-Disable Provisioner
+        if: env.ORACLE_PROXY_HOST != ''
+        env:
+          ORACLE_PROXY_HOST: ${{ env.ORACLE_PROXY_HOST }}
+          ORACLE_PROXY_USER: ${{ secrets.ORACLE_PROXY_USER }}
+          ORACLE_PROXY_SSH_KEY: ${{ secrets.ORACLE_PROXY_SSH_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::add-mask::$ORACLE_PROXY_HOST"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$ORACLE_PROXY_SSH_KEY" > ~/.ssh/oracle_proxy_id
+          chmod 600 ~/.ssh/oracle_proxy_id
+          PROXY_USER="${ORACLE_PROXY_USER:-ubuntu}"
+
+          VERIFIED=0
+          for ATTEMPT in 1 2 3 4 5; do
+            if ssh -fN -D 127.0.0.1:1080 \
+              -i ~/.ssh/oracle_proxy_id \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ExitOnForwardFailure=yes \
+              -o ConnectTimeout=10 \
+              "${PROXY_USER}@${ORACLE_PROXY_HOST}" 2>/dev/null; then
+              sleep 2
+              if curl -k -s -L --connect-timeout 6 -m 12 --proxy socks5h://127.0.0.1:1080 "https://stateexcise.assam.gov.in/index.php/site/login" | grep -qiE "assam|excise|loginform|logincaptcha"; then
+                echo "✅ New Oracle Cloud Mumbai VM verified over SSH SOCKS5 against stateexcise.assam.gov.in."
+                VERIFIED=1
+                break
+              fi
+              pkill -f "127.0.0.1:1080" || true
+            fi
+            echo "⏳ Waiting for fresh VM sshd/cloud-init (attempt ${ATTEMPT}/5)..."
+            sleep 15
+          done
+
+          if [ "$VERIFIED" -eq 1 ]; then
+            echo "🛑 Disabling oci-provisioner.yml now that permtrack-proxy is live and verified."
+            curl -s -X PUT \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/oci-provisioner.yml/disable" || true
+          else
+            echo "⚠️ VM is RUNNING but SSH/portal check not ready yet; will re-verify on next run."
+          fi

@@ -523,7 +523,7 @@ def main() -> int:
                         log(f"Pass {pass_num}/{args.passes} | {shape}: Quota/Limit response: {msg}")
                     else:
                         log(f"Pass {pass_num}/{args.passes} | {shape}: HTTP {status} ({code}): {msg}")
-                    time.sleep(3)
+                    time.sleep(6)
                 if target_instance_id:
                     break
             if target_instance_id:
