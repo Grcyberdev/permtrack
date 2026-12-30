@@ -36,10 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        bond: [IMFL, CS]
-    if: >-
-      (github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH') == 'BOTH' ||
-      (github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH') == matrix.bond
+        bond: ${{ fromJson((github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH') == 'IMFL' && '["IMFL"]' || (github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH') == 'CS' && '["CS"]' || '["IMFL","CS"]') }}
 
     steps:
       - name: Checkout Code
