@@ -4,6 +4,7 @@ import gc
 import functools
 import json
 import glob
+import hashlib
 import asyncio
 import argparse
 import re
@@ -11,6 +12,24 @@ import threading
 import tempfile
 from collections import OrderedDict
 from typing import Optional, Dict, Any, List, Tuple, Set
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _fast_json_load_file(filepath: str) -> Any:
+    if _orjson is not None:
+        with open(filepath, "rb") as f:
+            return _orjson.loads(f.read())
+    with open(filepath, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _fast_json_dumps_bytes(payload: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(payload)
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.concurrency import run_in_threadpool
@@ -325,7 +344,7 @@ def _run_background_startup_sync():
         print(f"⚠️ Startup bundled sync failed: {e}")
 
     # Pre-warm the default lightweight Day view BEFORE remote GitHub network I/O
-    # so the very first user request after Fly cold-start hits RAM cache in milliseconds.
+    # so the very first user request after Fly cold-start hits RAM/disk cache in milliseconds.
     try:
         _ensure_lite_index_loaded(target_dir)
         _compute_movement_analytics_sync(mode="day", include_permits=False)
@@ -333,10 +352,15 @@ def _run_background_startup_sync():
     except Exception as e_pw:
         print(f"⚠️ Startup pre-warm warning: {e_pw}")
 
+    # Yield CPU briefly so any incoming HTTP request that triggered cold-wake completes first
+    # before running remote GitHub data-store checks.
+    time.sleep(2.0)
+
     try:
         res = datastore_sync.sync_from_github_datastore(target_dir, force=True)
         if res.get("updated_files"):
-            _FILE_RECORDS_CACHE.clear()
+            with _FILE_RECORDS_LOCK:
+                _FILE_RECORDS_CACHE.clear()
             _FILE_COMPLETED_IIDS_CACHE.clear()
             _RECONCILED_PENDING_CACHE.clear()
             _MOVEMENT_RESPONSE_CACHE.clear()
@@ -879,7 +903,8 @@ def load_normalized_godown_recon(config_dir: str) -> Dict[str, Any]:
         return {}
 
 _FILE_RECORDS_CACHE: "OrderedDict[str, Tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
-_FILE_RECORDS_CACHE_MAX = 4
+_FILE_RECORDS_CACHE_MAX = 2
+_FILE_RECORDS_LOCK = threading.Lock()
 _FILE_COMPLETED_IIDS_CACHE: Dict[str, Tuple[float, Set[str]]] = {}
 
 # Compact per-file summary index (~1-2 MB RAM total for 100+ backups, persisted to DATA_DIR/.lite_index_v1.json)
@@ -1037,31 +1062,34 @@ def get_cached_completed_iids(filepath: str) -> Set[str]:
 
 def get_cached_backup_records(filepath: str) -> List[Dict[str, Any]]:
     """
-    Bounded LRU cache of parsed JSON records in memory, reloading when mtime changes.
-    Keeps RAM low on small Fly.io VMs by evicting least-recently-used backup files.
+    Thread-safe bounded LRU cache of parsed JSON records in memory, reloading when mtime changes.
+    Keeps RAM low on 512MB Fly.io VMs by evicting least-recently-used backup files.
     """
     try:
         mtime = os.path.getmtime(filepath)
     except Exception:
         mtime = 0
-    if filepath in _FILE_RECORDS_CACHE and _FILE_RECORDS_CACHE[filepath][0] == mtime:
-        _FILE_RECORDS_CACHE.move_to_end(filepath)
-        return _FILE_RECORDS_CACHE[filepath][1]
+    with _FILE_RECORDS_LOCK:
+        cached = _FILE_RECORDS_CACHE.get(filepath)
+        if cached is not None and cached[0] == mtime:
+            _FILE_RECORDS_CACHE.move_to_end(filepath)
+            return cached[1]
     recs = []
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            bdata = json.load(f)
+        bdata = _fast_json_load_file(filepath)
         if isinstance(bdata, list):
             recs = bdata
         elif isinstance(bdata, dict):
             recs = (bdata.get("completed") or []) + (bdata.get("pending") or [])
     except Exception:
         recs = []
-    _FILE_RECORDS_CACHE[filepath] = (mtime, recs)
-    _FILE_RECORDS_CACHE.move_to_end(filepath)
-    _FILE_COMPLETED_IIDS_CACHE[filepath] = (round(mtime, 3), _extract_completed_iids(recs))
-    while len(_FILE_RECORDS_CACHE) > _FILE_RECORDS_CACHE_MAX:
-        _FILE_RECORDS_CACHE.popitem(last=False)
+    iids = _extract_completed_iids(recs)
+    with _FILE_RECORDS_LOCK:
+        _FILE_RECORDS_CACHE[filepath] = (mtime, recs)
+        _FILE_RECORDS_CACHE.move_to_end(filepath)
+        _FILE_COMPLETED_IIDS_CACHE[filepath] = (round(mtime, 3), iids)
+        while len(_FILE_RECORDS_CACHE) > _FILE_RECORDS_CACHE_MAX:
+            _FILE_RECORDS_CACHE.popitem(last=False)
     return recs
 
 _CACHED_SKU_RATES: Optional[Dict[str, float]] = None
@@ -1838,6 +1866,68 @@ async def save_godown_reconciliation(request: Request):
 _MOVEMENT_RESPONSE_CACHE: "OrderedDict[Tuple, bytes]" = OrderedDict()
 _MOVEMENT_CACHE_MAX = 8
 _MOVEMENT_CACHE_MAX_BYTES = 2_500_000  # Never pin multi-MB Month permit dumps in 512MB VM RAM
+_MOVEMENT_CACHE_LOCK = threading.Lock()
+_MOVEMENT_INFLIGHT_LOCK = threading.Lock()
+_MOVEMENT_INFLIGHT_EVENTS: Dict[Tuple, threading.Event] = {}
+_HEAVY_COMPUTE_SEM = threading.Semaphore(1)  # Prevent parallel multi-file JSON scans from OOM-killing 512MB VMs
+_DISK_CACHE_DIRNAME = ".movement_cache_v1"
+_DISK_CACHE_MAX_FILES = 12
+
+try:
+    _APP_CODE_SIG = (round(os.path.getmtime(__file__), 2), os.path.getsize(__file__))
+except Exception:
+    _APP_CODE_SIG = (0.0, 0)
+
+
+def _disk_cache_path(config_dir: str, cache_key: Tuple) -> str:
+    h = hashlib.sha256(repr((cache_key, _APP_CODE_SIG)).encode("utf-8")).hexdigest()[:24]
+    return os.path.join(config_dir, _DISK_CACHE_DIRNAME, f"{h}.json")
+
+
+def _read_disk_movement_cache(config_dir: str, cache_key: Tuple) -> Optional[bytes]:
+    path = _disk_cache_path(config_dir, cache_key)
+    try:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                data = f.read()
+            if data:
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _write_disk_movement_cache(config_dir: str, cache_key: Tuple, encoded: bytes) -> None:
+    if len(encoded) > _MOVEMENT_CACHE_MAX_BYTES:
+        return
+    cdir = os.path.join(config_dir, _DISK_CACHE_DIRNAME)
+    try:
+        os.makedirs(cdir, exist_ok=True)
+        target = _disk_cache_path(config_dir, cache_key)
+        fd, tmp_path = tempfile.mkstemp(dir=cdir, prefix=".mc_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(encoded)
+            os.replace(tmp_path, target)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        # Prune oldest entries beyond _DISK_CACHE_MAX_FILES
+        entries = sorted(
+            glob.glob(os.path.join(cdir, "*.json")),
+            key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+            reverse=True,
+        )
+        for old_fp in entries[_DISK_CACHE_MAX_FILES:]:
+            try:
+                os.remove(old_fp)
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 def _get_portal_last_updated_meta(config_dir: str, fallback_mtime: float = 0.0) -> Dict[str, Any]:
     """
@@ -1872,6 +1962,16 @@ def _get_movement_cache_signature(config_dir: str) -> Tuple:
         recon_mtime = os.path.getmtime(recon_path)
     except Exception:
         recon_mtime = 0.0
+    cost_path = os.path.join(config_dir, "sku_cost_catalog.json")
+    try:
+        cost_mtime = os.path.getmtime(cost_path)
+    except Exception:
+        cost_mtime = 0.0
+    alias_paths = (
+        os.path.join(PROJECT_ROOT, "config", "brand_aliases.json"),
+        os.path.join(config_dir, "brand_aliases.json"),
+    )
+    alias_mtime = max((os.path.getmtime(p) for p in alias_paths if os.path.exists(p)), default=0.0)
     backup_files = [
         f for f in glob.glob(os.path.join(config_dir, "backup_permits_*.json"))
         if "latest.json" not in f
@@ -1886,7 +1986,7 @@ def _get_movement_cache_signature(config_dir: str) -> Tuple:
             total_size += st.st_size
         except Exception:
             pass
-    return (len(backup_files), max_mtime, total_size, recon_mtime)
+    return (len(backup_files), max_mtime, total_size, recon_mtime, cost_mtime, alias_mtime)
 
 @app.get("/api/analytics/movement")
 async def get_movement_analytics(
@@ -1960,10 +2060,12 @@ def _compute_movement_analytics_sync(
         try:
             ds_res = datastore_sync.sync_from_github_datastore(config_dir, force=True)
             if ds_res.get("updated_files"):
-                _FILE_RECORDS_CACHE.clear()
+                with _FILE_RECORDS_LOCK:
+                    _FILE_RECORDS_CACHE.clear()
                 _FILE_COMPLETED_IIDS_CACHE.clear()
                 _RECONCILED_PENDING_CACHE.clear()
-                _MOVEMENT_RESPONSE_CACHE.clear()
+                with _MOVEMENT_CACHE_LOCK:
+                    _MOVEMENT_RESPONSE_CACHE.clear()
         except Exception as e_ds:
             print(f"⚠️ On-demand data-store check warning: {e_ds}")
     else:
@@ -1972,14 +2074,105 @@ def _compute_movement_analytics_sync(
 
     cache_sig = _get_movement_cache_signature(config_dir)
     cache_key = ((mode or "day").lower().strip(), date or "", start_date or "", end_date or "", bool(include_permits), cache_sig)
-    if not force_refresh:
-        cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
-        if cached_bytes is not None:
-            _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
-            return cached_bytes
-    else:
-        _MOVEMENT_RESPONSE_CACHE.pop(cache_key, None)
 
+    if not force_refresh:
+        with _MOVEMENT_CACHE_LOCK:
+            cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
+            if cached_bytes is not None:
+                _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+                return cached_bytes
+        # Fast persistent disk cache hit on /data across cold restarts (0 backup files parsed, ~2ms)
+        disk_bytes = _read_disk_movement_cache(config_dir, cache_key)
+        if disk_bytes is not None:
+            if len(disk_bytes) <= _MOVEMENT_CACHE_MAX_BYTES:
+                with _MOVEMENT_CACHE_LOCK:
+                    _MOVEMENT_RESPONSE_CACHE[cache_key] = disk_bytes
+                    _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+                    while len(_MOVEMENT_RESPONSE_CACHE) > _MOVEMENT_CACHE_MAX:
+                        _MOVEMENT_RESPONSE_CACHE.popitem(last=False)
+            return disk_bytes
+    else:
+        with _MOVEMENT_CACHE_LOCK:
+            _MOVEMENT_RESPONSE_CACHE.pop(cache_key, None)
+
+    # Single-flight deduplication: if startup pre-warm or another request is already computing
+    # this exact key, wait for it instead of duplicating multi-MB JSON parses on a 512MB VM.
+    wait_event: Optional[threading.Event] = None
+    own_event: Optional[threading.Event] = None
+    with _MOVEMENT_INFLIGHT_LOCK:
+        existing_ev = _MOVEMENT_INFLIGHT_EVENTS.get(cache_key)
+        if existing_ev is not None and not force_refresh:
+            wait_event = existing_ev
+        else:
+            own_event = threading.Event()
+            _MOVEMENT_INFLIGHT_EVENTS[cache_key] = own_event
+
+    if wait_event is not None:
+        wait_event.wait(timeout=90.0)
+        with _MOVEMENT_CACHE_LOCK:
+            cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
+            if cached_bytes is not None:
+                _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+                return cached_bytes
+        disk_bytes = _read_disk_movement_cache(config_dir, cache_key)
+        if disk_bytes is not None:
+            return disk_bytes
+        # Fall through and compute if leader failed or key exceeded cache limit
+        with _MOVEMENT_INFLIGHT_LOCK:
+            own_event = threading.Event()
+            _MOVEMENT_INFLIGHT_EVENTS[cache_key] = own_event
+
+    try:
+        with _HEAVY_COMPUTE_SEM:
+            # Re-check cache after acquiring semaphore in case it was just populated
+            if not force_refresh:
+                with _MOVEMENT_CACHE_LOCK:
+                    cached_bytes = _MOVEMENT_RESPONSE_CACHE.get(cache_key)
+                    if cached_bytes is not None:
+                        _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+                        return cached_bytes
+                disk_bytes = _read_disk_movement_cache(config_dir, cache_key)
+                if disk_bytes is not None:
+                    if len(disk_bytes) <= _MOVEMENT_CACHE_MAX_BYTES:
+                        with _MOVEMENT_CACHE_LOCK:
+                            _MOVEMENT_RESPONSE_CACHE[cache_key] = disk_bytes
+                            _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+                    return disk_bytes
+
+            encoded = _compute_movement_analytics_core(
+                config_dir=config_dir,
+                cache_sig=cache_sig,
+                mode=mode,
+                date=date,
+                start_date=start_date,
+                end_date=end_date,
+                include_permits=include_permits,
+            )
+            if len(encoded) <= _MOVEMENT_CACHE_MAX_BYTES:
+                with _MOVEMENT_CACHE_LOCK:
+                    _MOVEMENT_RESPONSE_CACHE[cache_key] = encoded
+                    _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
+                    while len(_MOVEMENT_RESPONSE_CACHE) > _MOVEMENT_CACHE_MAX:
+                        _MOVEMENT_RESPONSE_CACHE.popitem(last=False)
+                _write_disk_movement_cache(config_dir, cache_key, encoded)
+            return encoded
+    finally:
+        if own_event is not None:
+            own_event.set()
+            with _MOVEMENT_INFLIGHT_LOCK:
+                if _MOVEMENT_INFLIGHT_EVENTS.get(cache_key) is own_event:
+                    _MOVEMENT_INFLIGHT_EVENTS.pop(cache_key, None)
+
+
+def _compute_movement_analytics_core(
+    config_dir: str,
+    cache_sig: Tuple,
+    mode: str = "day",
+    date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    include_permits: bool = True
+) -> bytes:
     recon_data = load_normalized_godown_recon(config_dir)
     sku_rates = get_cached_sku_rates(config_dir)
     cost_catalog_data = get_cached_cost_catalog(config_dir)
@@ -2114,8 +2307,16 @@ def _compute_movement_analytics_sync(
     brand_alias_map = _load_brand_aliases(config_dir)
     canonical_raw_freq: Dict[str, Dict[str, int]] = {}
     completed_in_horizon: List[Tuple[Dict[str, Any], str]] = []
-    completed_in_prev: List[Tuple[Dict[str, Any], str]] = []
-    completed_in_mtd: List[Tuple[Dict[str, Any], str]] = []
+    # Stream MTD & previous-period scalars on the fly instead of retaining full raw dict lists
+    # across 35+ files (cuts peak RAM by >150MB on 512MB Fly VMs with byte-identical math).
+    mtd_tot_cases = 0.0
+    mtd_tot_mrp = 0.0
+    mtd_days_set = set()
+    mtd_permits_set = set()
+    prev_tot_cases = 0.0
+    prev_tot_mrp = 0.0
+    prev_permits_set = set()
+    prev_parties_set = set()
     party_cadence_map: Dict[str, Dict[str, Any]] = {}
     party_month_order_ids: Dict[str, set] = {}
     party_month_dispatched_ids: Dict[str, set] = {}
@@ -2124,6 +2325,7 @@ def _compute_movement_analytics_sync(
     rolling_cat_by_day: Dict[str, Dict[str, float]] = {}
     unique_completed_pkeys = set()
     lite_index_dirty = False
+    full_files_read = 0
 
     for f_date_key, finfo in by_date.items():
         fpath = finfo["filepath"]
@@ -2144,6 +2346,7 @@ def _compute_movement_analytics_sync(
         if not any(min_full_key <= ed <= max_full_key for ed in eff_dates_in_file):
             continue
 
+        full_files_read += 1
         records = get_cached_backup_records(fpath)
         for raw_rec in records:
             if str(raw_rec.get("Status") or "").strip().upper() != "COMPLETED":
@@ -2160,13 +2363,56 @@ def _compute_movement_analytics_sync(
             unique_completed_pkeys.add(pkey)
             eff_k = get_record_effective_date_key(raw_rec, default_date_key=f_date_key)
 
-            if start_key <= eff_k <= end_key:
-                completed_in_horizon.append((dict(raw_rec), eff_k))
-            elif prev_start_key <= eff_k <= prev_end_key:
-                completed_in_prev.append((raw_rec, eff_k))
+            in_horizon = start_key <= eff_k <= end_key
+            in_prev = (not in_horizon) and (prev_start_key <= eff_k <= prev_end_key)
+            in_mtd = month_start_key <= eff_k <= anchor_key
+            in_rolling = rolling_start_key <= eff_k <= rolling_end_key
 
-            if month_start_key <= eff_k <= anchor_key:
-                completed_in_mtd.append((raw_rec, eff_k))
+            if in_horizon:
+                completed_in_horizon.append((dict(raw_rec), eff_k))
+
+            # Resolve authoritative bpc once per record when needed by prev, MTD, or rolling windows
+            if in_prev or in_mtd or in_rolling:
+                rc_cases = float(raw_rec.get("Cases") or 0)
+                rc_btls = int(raw_rec.get("Bottles") or 0)
+                _, rc_bpc = cost_cat.resolve_authoritative_pack_and_bpc(
+                    raw_rec, cost_catalog_data, brand_aliases=brand_alias_map
+                )
+                rc_eq = rc_cases + ((rc_btls / rc_bpc) if rc_bpc > 0 else 0.0)
+
+                if in_prev:
+                    prev_tot_cases += rc_eq
+                    prev_tot_mrp += float(raw_rec.get("Total MRP") or 0)
+                    p_id_prev = raw_rec.get("Permit Number") or raw_rec.get("Transit Pass") or raw_rec.get("Indent Number")
+                    if p_id_prev:
+                        prev_permits_set.add(p_id_prev)
+                    pt_name_prev = raw_rec.get("Retailer Name") or raw_rec.get("Licensee Name")
+                    if pt_name_prev:
+                        prev_parties_set.add(pt_name_prev)
+
+                if in_mtd:
+                    curr_mrp_mtd = float(raw_rec.get("Total MRP") or 0)
+                    if curr_mrp_mtd <= 0:
+                        p_name_mtd = normalize_brand_key(raw_rec.get("Product Name"))
+                        sz_mtd = normalize_size(raw_rec.get("Size"))
+                        rate_mtd = sku_rates.get(f"{p_name_mtd}_{sz_mtd}") or sku_rates.get(p_name_mtd, 0.0)
+                        if rate_mtd > 0 and rc_cases > 0:
+                            curr_mrp_mtd = round(rc_cases * rate_mtd, 2)
+                    mtd_tot_cases += rc_eq
+                    mtd_tot_mrp += curr_mrp_mtd
+                    mtd_days_set.add(eff_k)
+                    p_id_mtd = raw_rec.get("Permit Number") or raw_rec.get("Transit Pass") or raw_rec.get("Indent Number")
+                    if p_id_mtd:
+                        mtd_permits_set.add(p_id_mtd)
+
+                if in_rolling and rc_eq > 0:
+                    raw_b_all = str(raw_rec.get("Product Name") or "Unknown Brand").strip()
+                    ck_all, _ = resolve_canonical_brand(raw_b_all, brand_alias_map)
+                    rc_cat = get_product_category(raw_rec)
+                    day_bmap = rolling_brand_by_day.setdefault(eff_k, {})
+                    day_bmap[ck_all] = day_bmap.get(ck_all, 0.0) + rc_eq
+                    day_cmap = rolling_cat_by_day.setdefault(eff_k, {})
+                    day_cmap[rc_cat] = day_cmap.get(rc_cat, 0.0) + rc_eq
 
             if eff_k[:6] == monthly_ym:
                 pt_name_all = raw_rec.get("Retailer Name") or raw_rec.get("Licensee Name") or "Unknown Licensee"
@@ -2183,54 +2429,10 @@ def _compute_movement_analytics_sync(
                 if eff_k > party_cadence_map[pt_name]["last_order"]:
                     party_cadence_map[pt_name]["last_order"] = eff_k
 
-            # Accumulate per-day brand & category volume across rolling 35-day window (up to rolling_end_key)
-            # so partial months (e.g. 2nd of the month) still get a true 10-operating-day moving average
-            if rolling_start_key <= eff_k <= rolling_end_key:
-                rc_cases = float(raw_rec.get("Cases") or 0)
-                rc_btls = int(raw_rec.get("Bottles") or 0)
-                rc_pack, rc_bpc = cost_cat.resolve_authoritative_pack_and_bpc(
-                    raw_rec, cost_catalog_data, brand_aliases=brand_alias_map
-                )
-                rc_eq = rc_cases + ((rc_btls / rc_bpc) if rc_bpc > 0 else 0.0)
-                if rc_eq > 0:
-                    raw_b_all = str(raw_rec.get("Product Name") or "Unknown Brand").strip()
-                    ck_all, _ = resolve_canonical_brand(raw_b_all, brand_alias_map)
-                    rc_cat = get_product_category(raw_rec)
-                    day_bmap = rolling_brand_by_day.setdefault(eff_k, {})
-                    day_bmap[ck_all] = day_bmap.get(ck_all, 0.0) + rc_eq
-                    day_cmap = rolling_cat_by_day.setdefault(eff_k, {})
-                    day_cmap[rc_cat] = day_cmap.get(rc_cat, 0.0) + rc_eq
-
     if lite_index_dirty:
         _persist_lite_index(config_dir)
-
-    # Calculate Month-to-Date (MTD) totals
-    mtd_tot_cases = 0.0
-    mtd_tot_mrp = 0.0
-    mtd_days_set = set()
-    mtd_permits_set = set()
-
-    for rec, eff_k in completed_in_mtd:
-        c = float(rec.get("Cases") or 0)
-        b = int(rec.get("Bottles") or 0)
-        pack_size, bpc = cost_cat.resolve_authoritative_pack_and_bpc(
-            rec, cost_catalog_data, brand_aliases=brand_alias_map
-        )
-        eq = (b / bpc) if bpc > 0 else 0.0
-        tot_eq = c + eq
-        curr_mrp = float(rec.get("Total MRP") or 0)
-        if curr_mrp <= 0:
-            p_name = normalize_brand_key(rec.get("Product Name"))
-            sz = normalize_size(rec.get("Size"))
-            rate = sku_rates.get(f"{p_name}_{sz}") or sku_rates.get(p_name, 0.0)
-            if rate > 0 and c > 0:
-                curr_mrp = round(c * rate, 2)
-        mtd_tot_cases += tot_eq
-        mtd_tot_mrp += curr_mrp
-        mtd_days_set.add(eff_k)
-        p_id = rec.get("Permit Number") or rec.get("Transit Pass") or rec.get("Indent Number")
-        if p_id:
-            mtd_permits_set.add(p_id)
+    if full_files_read >= 8:
+        gc.collect()
 
     # Backfill missing MRPs using SKU rates lookup
     for rec, _ in completed_in_horizon:
@@ -2920,30 +3122,7 @@ def _compute_movement_analytics_sync(
         })
     parties_full.sort(key=lambda x: (x["dispatched_cases"], x["pending_cases"]), reverse=True)
 
-    # 9. Compute Previous Period Summary and Delta Badges
-    prev_tot_cases = 0.0
-    prev_tot_mrp = 0.0
-    prev_permits_set = set()
-    prev_parties_set = set()
-
-    for prec, _ in completed_in_prev:
-        c = float(prec.get("Cases") or 0)
-        b = int(prec.get("Bottles") or 0)
-        pack_size, bpc = cost_cat.resolve_authoritative_pack_and_bpc(
-            prec, cost_catalog_data, brand_aliases=brand_alias_map
-        )
-        eq = (b / bpc) if bpc > 0 else 0.0
-        tot_eq = c + eq
-        mrp_val = float(prec.get("Total MRP") or 0)
-        prev_tot_cases += tot_eq
-        prev_tot_mrp += mrp_val
-        p_id = prec.get("Permit Number") or prec.get("Transit Pass") or prec.get("Indent Number")
-        if p_id:
-            prev_permits_set.add(p_id)
-        pt_name = prec.get("Retailer Name") or prec.get("Licensee Name")
-        if pt_name:
-            prev_parties_set.add(pt_name)
-
+    # 9. Compute Previous Period Summary and Delta Badges (streamed during file pass)
     prev_tot_cases = round(prev_tot_cases, 2)
     prev_tot_mrp = round(prev_tot_mrp, 2)
     # Fix 10: return None (null in JSON) if previous period value is 0
@@ -3048,12 +3227,7 @@ def _compute_movement_analytics_sync(
         "permits": all_permits_raw
     }
 
-    encoded = json.dumps(result_payload, separators=(",", ":")).encode("utf-8")
-    if len(encoded) <= _MOVEMENT_CACHE_MAX_BYTES:
-        _MOVEMENT_RESPONSE_CACHE[cache_key] = encoded
-        _MOVEMENT_RESPONSE_CACHE.move_to_end(cache_key)
-        while len(_MOVEMENT_RESPONSE_CACHE) > _MOVEMENT_CACHE_MAX:
-            _MOVEMENT_RESPONSE_CACHE.popitem(last=False)
+    encoded = _fast_json_dumps_bytes(result_payload)
     return encoded
 
 

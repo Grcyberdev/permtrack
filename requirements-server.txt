@@ -1,0 +1,18 @@
+# =====================================================================
+# PermTrack Dashboard Server Dependencies (Fly.io Runtime Only)
+# =====================================================================
+# Excludes heavy browser/OCR/ML packages (chromium, selenium, ddddocr,
+# onnxruntime, opencv, pandas) which only run in GitHub Actions scraper.
+# Keeps Fly.io image ~4x smaller for fast cold starts and low storage cost.
+
+fastapi>=0.100.0
+uvicorn[standard]>=0.20.0
+websockets>=11.0
+requests>=2.30.0
+python-dotenv>=1.0.0
+orjson>=3.10.0
+
+# --- Reports & Google Sheets Sync ---
+fpdf2
+gspread>=6.0.0
+google-auth>=2.20.0

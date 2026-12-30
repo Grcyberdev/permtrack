@@ -3,19 +3,15 @@ FROM python:3.11-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies
+# Minimal OS dependencies only (no Chromium/Tesseract — all scraping runs in GitHub Actions)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
     ca-certificates \
     tzdata \
-    chromium \
-    chromium-driver \
-    tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements and install python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install lightweight server-only Python dependencies
+COPY requirements-server.txt .
+RUN pip install --no-cache-dir -r requirements-server.txt
 
 # Copy application files
 COPY app.py .
@@ -31,10 +27,8 @@ ENV PORT=8080
 ENV PYTHONUNBUFFERED=1
 ENV DATA_DIR=/data
 ENV TZ=Asia/Kolkata
-ENV CHROME_BIN=/usr/bin/chromium
-ENV CHROMEDRIVER_PATH=/usr/bin/chromedriver
 
 RUN mkdir -p /data
 
-# Command to run FastAPI server
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
+# Run FastAPI with fast httptools parser and minimal access-log overhead
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080", "--http", "httptools", "--no-access-log"]
