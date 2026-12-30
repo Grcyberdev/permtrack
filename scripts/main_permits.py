@@ -8,6 +8,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 import glob
 import json
 import re
+import signal
 import time
 import argparse
 import requests
@@ -1821,14 +1822,14 @@ def capture_stockdispatch_form_schema(driver, config_dir):
                 btn_onclick: submitBtn ? (submitBtn.getAttribute('onclick') || '') : ''
             };
         """)
-        if not schema or not schema.get("from_name") or not schema.get("to_name") or not schema.get("status_name"):
-            print(f"   ℹ️ stockdispatch form schema not savable (AJAX or unnamed inputs): {schema}")
+        if not schema or not schema.get("from_name") or not schema.get("to_name"):
+            print(f"   ℹ️ stockdispatch form schema not savable (missing datepicker names): {schema}")
             return None
         os.makedirs(config_dir, exist_ok=True)
         out_path = os.path.join(config_dir, FORM_SCHEMA_FILENAME)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(schema, f, indent=2)
-        print(f"   🧠 Saved stockdispatch Search form schema ({schema['method']} {schema['from_name']}/{schema['to_name']}/{schema['status_name']}).")
+        print(f"   🧠 Saved stockdispatch Search form schema ({schema['method']} {schema['from_name']}/{schema['to_name']}/{schema.get('status_name') or 'ui-status'}).")
         return schema
     except Exception:
         return None
@@ -1852,7 +1853,7 @@ def try_direct_filtered_stockdispatch_submit(driver, wait, dispatch_url, start_d
     from_name = (schema.get("from_name") or "").strip()
     to_name = (schema.get("to_name") or "").strip()
     status_name = (schema.get("status_name") or "").strip()
-    if not (from_name and to_name and status_name):
+    if not (from_name and to_name):
         return False
     # If portal uses a custom JS onclick handler that doesn't submit a real form, fall back safely
     btn_onclick = (schema.get("btn_onclick") or "").lower()
@@ -1891,7 +1892,8 @@ def try_direct_filtered_stockdispatch_submit(driver, wait, dispatch_url, start_d
     fields = dict(schema.get("extra_fields") or {})
     fields[from_name] = from_str
     fields[to_name] = to_str
-    fields[status_name] = status_val
+    if status_name:
+        fields[status_name] = status_val
     if csrf_name and csrf_val:
         fields[csrf_name] = csrf_val
     if schema.get("submit_name"):
@@ -1938,19 +1940,61 @@ def try_direct_filtered_stockdispatch_submit(driver, wait, dispatch_url, start_d
                     """)
                     if ready:
                         time.sleep(1.5)
-                        # Verify datepicker reflects requested window (or form accepted POST)
                         actual_dp = driver.execute_script("return (document.getElementById('datepicker') || {}).value || '';") or ""
-                        if actual_dp and (start_date.strftime("%d") in actual_dp or start_date.strftime("%b").lower() in actual_dp.lower()):
+                        if status_name and actual_dp and (start_date.strftime("%d") in actual_dp or start_date.strftime("%b").lower() in actual_dp.lower()):
                             print(f"   ✅ Direct filtered {method} loaded in {time.time() - t0:.1f}s (skipped 140s unfiltered GET!).")
                             return True
-                        # Even if datepicker reset visually, check if table already rendered filtered rows; fall back cleanly to UI search on the loaded page
-                        print(f"   ✅ Direct {method} reached stockdispatch in {time.time() - t0:.1f}s (applying UI filter to guarantee exact range).")
+                        print(f"   ✅ Direct date-filtered {method} reached stockdispatch in {time.time() - t0:.1f}s (applying UI status filter now).")
                         return "LANDED_NEEDS_FILTER"
             except Exception:
                 pass
     except Exception as e_direct:
         print(f"   ℹ️ Direct filtered submit warning ({str(e_direct).splitlines()[0]}); falling back to standard GET.")
     return False
+
+
+_LIVE_SHARD_CHECKPOINT = {}
+
+
+def _flush_live_shard_checkpoint(mark_partial=True):
+    """Atomically checkpoints extracted pending/completed records to --export-raw-json so progress is never lost on timeout/cancel."""
+    path = _LIVE_SHARD_CHECKPOINT.get("export_path")
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        bond = _LIVE_SHARD_CHECKPOINT.get("bond", "BOTH")
+        p_recs = list(_LIVE_SHARD_CHECKPOINT.get("pending") or [])
+        c_recs = list(_LIVE_SHARD_CHECKPOINT.get("completed") or [])
+        cc_obj = _LIVE_SHARD_CHECKPOINT.get("cost_catalog") or {}
+        payload = {
+            "bond": bond,
+            "target_date": _LIVE_SHARD_CHECKPOINT.get("target_date", ""),
+            "all_pending": p_recs,
+            "all_completed": c_recs,
+            "failed_bonds": [bond] if (mark_partial and bond in ("IMFL", "CS")) else [],
+            "total_extraction_errors": 0,
+            "has_errors": bool(mark_partial),
+            "imfl_attempted": bond in ("IMFL", "BOTH"),
+            "imfl_ok": (not mark_partial) and bond in ("IMFL", "BOTH"),
+            "imfl_success": (not mark_partial) and bond in ("IMFL", "BOTH"),
+            "cs_attempted": bond in ("CS", "BOTH"),
+            "cs_ok": (not mark_partial) and bond in ("CS", "BOTH"),
+            "cs_success": (not mark_partial) and bond in ("CS", "BOTH"),
+            "cost_catalog_skus": cc_obj.get("skus", {}) if isinstance(cc_obj, dict) else {},
+        }
+        tmp_p = path + ".tmp"
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_p, path)
+    except Exception:
+        pass
+
+
+def _handle_sigterm(signum, frame):
+    print("⚠️ Received termination signal; flushing partial shard checkpoint before exit...")
+    _flush_live_shard_checkpoint(mark_partial=True)
+    sys.exit(143)
 
 
 def scrape_permits_from_stock_dispatch(
@@ -2372,6 +2416,9 @@ def scrape_permits_from_stock_dispatch(
                         continue
                     
                     if is_completed:
+                        if _LIVE_SHARD_CHECKPOINT.get("export_path") and len(results) > 0 and (len(results) % 15 == 0):
+                            _LIVE_SHARD_CHECKPOINT["completed"] = list(results)
+                            _flush_live_shard_checkpoint(mark_partial=True)
                         # ⚡ Fast cache check: ONLY skip Form-34 if cached indent is Form-34 verified
                         # (has Vehicle Number or Bulk Litres > 0) and free of BL quantity corruption.
                         cache_k = (indent_num or "").strip()
@@ -2409,18 +2456,21 @@ def scrape_permits_from_stock_dispatch(
                         except Exception as e_f34:
                             print(f"   ℹ️ Form-34 error for {indent_num}: {e_f34}")
                             
-                        # Primary cross-verification: Transport Permit modal (Col 2) for approved quantities & MRP
-                        # When Form-34 already succeeded, keep Col 2 wait brief (MRP enrichment only, backfilled otherwise).
+                        # Skip redundant Col-2 Transport Permit modal when Form-34 already succeeded with valid SKU lines.
+                        # Form-34 is the official physical dispatch authority (Brand, Size, Cases, Bottles, BL, LPL, Vehicle, Challan Date),
+                        # and MRP is enriched via sku_cost_catalog / printindent / sku_rates. Skipping Col-2 cuts portal load in half
+                        # and prevents HTTP 429 rate-limit 65s stalls during large IMFL catch-ups.
                         modal_lines, m_cases, m_bottles, modal_ok = [], 0, 0, False
-                        try:
-                            modal_lines, m_cases, m_bottles, modal_ok = open_and_parse_strict_modal(
-                                driver, wait, indent_num, cols, target_col_idx=2, permit_num=permit_num,
-                                max_attempts=(1 if f34_ok else 2),
-                                wait_timeout_sec=(6.0 if f34_ok else 10.0),
-                            )
-                            purge_all_modals(driver)
-                        except Exception as e_modal:
-                            purge_all_modals(driver)
+                        if not (f34_ok and f34_lines and (f34_c > 0 or f34_b > 0)):
+                            try:
+                                modal_lines, m_cases, m_bottles, modal_ok = open_and_parse_strict_modal(
+                                    driver, wait, indent_num, cols, target_col_idx=2, permit_num=permit_num,
+                                    max_attempts=2,
+                                    wait_timeout_sec=10.0,
+                                )
+                                purge_all_modals(driver)
+                            except Exception as e_modal:
+                                purge_all_modals(driver)
                             
                         # Note: Never fallback to Column 1 (Indent Modal) for completed passes,
                         # because Indent contains requested/unapproved requisition quantities,
@@ -2806,12 +2856,18 @@ def scrape_permits_from_stock_dispatch(
                             "extraction_error": True
                         })
                         
-            # Checkpoint cost catalog atomically after each page if updated
+            # Checkpoint cost catalog and live shard atomically after each page
             if cost_catalog is not None and cost_updates_this_call > 0:
                 try:
                     cost_cat.save_cost_catalog(automation_utils.get_data_dir(), cost_catalog)
                 except Exception as e_save_cc:
                     print(f"   ⚠️ Non-fatal cost catalog checkpoint save error: {e_save_cc}")
+            if _LIVE_SHARD_CHECKPOINT.get("export_path"):
+                if status_filter == "Pass Issued":
+                    _LIVE_SHARD_CHECKPOINT["completed"] = list(results)
+                else:
+                    _LIVE_SHARD_CHECKPOINT["pending"] = list(results)
+                _flush_live_shard_checkpoint(mark_partial=True)
 
             if cost_catalog_only and harvest_attempts_this_call >= max_harvest_indents:
                 break
@@ -3111,6 +3167,21 @@ def main():
     cs_ok = False
     cs_success = False
     failed_bonds = []
+
+    if args.export_raw_json and not args.merge_raw_jsons:
+        _LIVE_SHARD_CHECKPOINT.clear()
+        _LIVE_SHARD_CHECKPOINT.update({
+            "export_path": args.export_raw_json,
+            "bond": args.bond,
+            "target_date": date_str,
+            "pending": [],
+            "completed": [],
+            "cost_catalog": cost_catalog,
+        })
+        try:
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+        except Exception:
+            pass
 
     if args.merge_raw_jsons:
         shard_paths = [p.strip() for p in args.merge_raw_jsons.split(",") if p.strip()]
