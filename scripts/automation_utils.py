@@ -83,12 +83,13 @@ def navigate_to_url_with_retry(driver, url, max_retries=5, wait_time=5, page_loa
     using_public_indian_proxy = using_indian_proxy and not using_static_proxy
 
     if page_load_timeout is None:
+        is_login = "site/login" in (url or "").lower()
         if using_public_indian_proxy:
-            # Fail fast on flaky public Indian proxies instead of hanging 180s x 5
-            page_load_timeout = 45 if "site/login" in (url or "").lower() else 65
+            # Keep login fast-fail (45s), but allow 120s for heavy IMFL stockdispatch initial PHP render
+            page_load_timeout = 45 if is_login else 120
         else:
             # Static Indian proxy / direct: 60s for login, 120s for heavy stockdispatch queries
-            page_load_timeout = 60 if "site/login" in (url or "").lower() else 120
+            page_load_timeout = 60 if is_login else 120
 
     if using_public_indian_proxy and max_retries > 2:
         max_retries = 2
@@ -466,23 +467,36 @@ def setup_driver(headless=False):
                     subprocess.run(["pkill", "-f", "chromium"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except: pass
 
-            # 0. CI/CD Environment (Github Actions) - Use WebDriverManager with native Selenium Manager fallback
-            # Github Actions sets 'CI' env var. We want standard manager there.
+            # 0. CI/CD Environment (Github Actions) - Prefer pre-installed chromedriver for <1s startup
             if os.environ.get('CI'):
-                print("      🌍 CI Environment detected (Github Actions). Using WebDriverManager...")
-                
-                try:
-                    # If proxy_options exist, wire_webdriver injects them. Otherwise it works exactly like standard selenium.
-                    if proxy_options:
-                         driver = wire_webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options, seleniumwire_options=proxy_options)
-                    else:
-                         driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options)
-                except Exception as manager_err:
-                    print(f"      ⚠️ WebDriverManager failed on CI ({manager_err}). Falling back to native Selenium Manager...")
-                    if proxy_options:
-                         driver = wire_webdriver.Chrome(options=chrome_options, seleniumwire_options=proxy_options)
-                    else:
-                         driver = webdriver.Chrome(options=chrome_options)
+                ci_driver = shutil.which("chromedriver")
+                if ci_driver and os.path.exists(ci_driver):
+                    print(f"      🌍 CI Environment detected. Using pre-installed ChromeDriver: {ci_driver}")
+                    try:
+                        service = Service(executable_path=ci_driver)
+                        if proxy_options:
+                            driver = wire_webdriver.Chrome(service=service, options=chrome_options, seleniumwire_options=proxy_options)
+                        else:
+                            driver = webdriver.Chrome(service=service, options=chrome_options)
+                    except Exception as ci_drv_err:
+                        print(f"      ⚠️ Pre-installed ChromeDriver failed ({ci_drv_err}); falling back to Selenium Manager...")
+                        if proxy_options:
+                            driver = wire_webdriver.Chrome(options=chrome_options, seleniumwire_options=proxy_options)
+                        else:
+                            driver = webdriver.Chrome(options=chrome_options)
+                else:
+                    print("      🌍 CI Environment detected (Github Actions). Using WebDriverManager...")
+                    try:
+                        if proxy_options:
+                            driver = wire_webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options, seleniumwire_options=proxy_options)
+                        else:
+                            driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options)
+                    except Exception as manager_err:
+                        print(f"      ⚠️ WebDriverManager failed on CI ({manager_err}). Falling back to native Selenium Manager...")
+                        if proxy_options:
+                            driver = wire_webdriver.Chrome(options=chrome_options, seleniumwire_options=proxy_options)
+                        else:
+                            driver = webdriver.Chrome(options=chrome_options)
                 
                 # CRITICAL: INCREASE TIMEOUTS FOR TOR / CI
                 driver.set_page_load_timeout(600)
@@ -559,6 +573,29 @@ def setup_driver(headless=False):
     print("❌ Failed to initialize Chrome Driver after multiple attempts.")
     sys.exit(1)
 
+_DDDDOCR_SINGLETON = None
+
+
+def enable_fast_asset_blocking(driver):
+    """
+    Blocks non-essential image/font/analytics assets via Chrome CDP after login
+    so heavy portal pages (Indentlist, Form-34, printindent) load faster over slow proxies.
+    Never blocks HTML, JS, CSS, or AJAX endpoints.
+    """
+    try:
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.setBlockedURLs", {
+            "urls": [
+                "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico",
+                "*.woff", "*.woff2", "*.ttf", "*.eot",
+                "*fonts.googleapis.com*", "*fonts.gstatic.com*",
+                "*google-analytics.com*", "*googletagmanager.com*",
+            ]
+        })
+    except Exception:
+        pass
+
+
 def solve_captcha_ocr(driver, captcha_element_id="loginCaptcha"):
     """
     Attempts to solve the captcha using OCR.
@@ -566,6 +603,7 @@ def solve_captcha_ocr(driver, captcha_element_id="loginCaptcha"):
     Returns None otherwise.
     Cleans up debug images automatically.
     """
+    global _DDDDOCR_SINGLETON
     try:
         import ddddocr
     except ImportError:
@@ -605,45 +643,51 @@ def solve_captcha_ocr(driver, captcha_element_id="loginCaptcha"):
                 print("⚠️ Could not locate visible Captcha Image element for OCR.")
                 return None
 
-        # Give 1s if size is not yet rendered
-        for _ in range(6):
-            if captcha_img.is_displayed() and captcha_img.size.get('width', 0) > 10:
-                break
-            time.sleep(0.5)
+        # Wait until image bytes have finished decoding in the DOM (naturalWidth > 20)
+        for _ in range(16):
+            try:
+                ready = driver.execute_script(
+                    "var im = arguments[0]; return !!(im && im.complete && im.naturalWidth > 20 && im.naturalHeight > 10);",
+                    captcha_img,
+                )
+                if ready:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.35)
 
-        # Save screenshot of the element
-        # Strategy: 1. Try Element Screenshot -> 2. Canvas Base64 Extraction -> 3. Fallback to Full Page Crop
-        
+        # Strategy: 1. Canvas Base64 extraction directly from DOM (pixel-exact, zero disk I/O)
+        #           2. Element Screenshot
+        #           3. Full Page Crop fallback
         image_bytes = None
         try:
-            captcha_img.screenshot(screenshot_path)
-            if os.path.exists(screenshot_path) and os.path.getsize(screenshot_path) >= 100:
-                with open(screenshot_path, "rb") as f:
-                    image_bytes = f.read()
-            else:
-                raise Exception("Screenshot file missing or too small")
-        except Exception as e_ss:
-            # High-fidelity fallback 1: Canvas Base64 extraction directly from DOM memory
-            try:
-                import base64
-                b64_str = driver.execute_script("""
-                    var img = arguments[0];
-                    if (!img) return null;
-                    var canvas = document.createElement('canvas');
-                    canvas.width = img.naturalWidth || img.width || 120;
-                    canvas.height = img.naturalHeight || img.height || 40;
-                    var ctx = canvas.getContext('2d');
-                    ctx.drawImage(img, 0, 0);
-                    return canvas.toDataURL('image/png').split(',')[1];
-                """, captcha_img)
-                if b64_str:
-                    image_bytes = base64.b64decode(b64_str)
-                    with open(screenshot_path, "wb") as f:
-                        f.write(image_bytes)
-            except Exception as e_canvas:
-                image_bytes = None
+            import base64
+            b64_str = driver.execute_script("""
+                var img = arguments[0];
+                if (!img || !img.complete || (img.naturalWidth || 0) < 20) return null;
+                var canvas = document.createElement('canvas');
+                canvas.width = img.naturalWidth || img.width || 120;
+                canvas.height = img.naturalHeight || img.height || 40;
+                var ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0);
+                return canvas.toDataURL('image/png').split(',')[1];
+            """, captcha_img)
+            if b64_str:
+                raw_bytes = base64.b64decode(b64_str)
+                if len(raw_bytes) >= 150:
+                    image_bytes = raw_bytes
+        except Exception:
+            image_bytes = None
 
-            if not image_bytes:
+        if not image_bytes:
+            try:
+                captcha_img.screenshot(screenshot_path)
+                if os.path.exists(screenshot_path) and os.path.getsize(screenshot_path) >= 100:
+                    with open(screenshot_path, "rb") as f:
+                        image_bytes = f.read()
+            except Exception as e_ss:
                 print(f"   ⚠️ Element screenshot failed: {e_ss}. Using Full Page Crop fallback...")
                 from PIL import Image
                 full_screenshot_path = "full_page_debug.png"
@@ -652,19 +696,28 @@ def solve_captcha_ocr(driver, captcha_element_id="loginCaptcha"):
                 try:
                     location = captcha_img.location
                     size = captcha_img.size
-                    left = location['x'] - 5
-                    top = location['y'] - 5
-                    right = location['x'] + size['width'] + 5
-                    bottom = location['y'] + size['height'] + 5
-                    image = image.crop((left, int(top), int(right), int(bottom)))
+                    left = max(0, int(location['x']) - 5)
+                    top = max(0, int(location['y']) - 5)
+                    right = int(location['x'] + size['width'] + 5)
+                    bottom = int(location['y'] + size['height'] + 5)
+                    image = image.crop((left, top, right, bottom))
                 except:
                     print("   ⚠️ Dynamic crop failed. Using fixed fallback box.")
                     image = image.crop((700, 300, 900, 400))
                 image.save(screenshot_path)
-                try: os.remove(full_screenshot_path) 
+                try: os.remove(full_screenshot_path)
                 except: pass
-        
+                if os.path.exists(screenshot_path):
+                    with open(screenshot_path, "rb") as f:
+                        image_bytes = f.read()
+
+        if not image_bytes:
+            print("⚠️ Could not extract captcha image bytes.")
+            return None
+
         if not has_ddddocr:
+            with open(screenshot_path, "wb") as f:
+                f.write(image_bytes)
             print(f"   🖼️  Captcha saved to: {os.path.abspath(screenshot_path)}")
             try:
                 import subprocess
@@ -673,12 +726,10 @@ def solve_captcha_ocr(driver, captcha_element_id="loginCaptcha"):
             manual_code = input("   ⌨️  Please enter the CAPTCHA code shown in the image (or blank to retry): ")
             return manual_code.strip() if manual_code.strip() else None
 
-        # Process image with ddddocr
-        ocr = ddddocr.DdddOcr(show_ad=False)
-        with open(screenshot_path, 'rb') as f:
-            image_bytes = f.read()
-        
-        final_text = ocr.classification(image_bytes)
+        # Process image with cached ddddocr singleton (avoids reloading ONNX weights on every attempt)
+        if _DDDDOCR_SINGLETON is None:
+            _DDDDOCR_SINGLETON = ddddocr.DdddOcr(show_ad=False)
+        final_text = _DDDDOCR_SINGLETON.classification(image_bytes)
         
         if final_text and len(final_text) in [5, 6]:
              print(f"🤖 ddddocr Final Decision: '{final_text}'")

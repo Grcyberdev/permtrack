@@ -5,6 +5,8 @@ on:
     # Runs every 5 minutes 24/7 entirely in the cloud (zero local Mac usage).
     # Automatically verifies SSH SOCKS5 and disables itself once the Mumbai VM is live.
     - cron: '*/5 * * * *'
+  repository_dispatch:
+    types: [snatch-oci-vm]
   workflow_dispatch:
 
 permissions:

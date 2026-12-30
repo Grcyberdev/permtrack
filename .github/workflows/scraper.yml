@@ -30,9 +30,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scrape-permits:
+  scrape-bond:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        bond: [IMFL, CS]
+    if: >-
+      (github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH') == 'BOTH' ||
+      (github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH') == matrix.bond
 
     steps:
       - name: Checkout Code
@@ -46,7 +53,7 @@ jobs:
             cp -f /tmp/ds_pull/backup_permits_*.json config/ 2>/dev/null || true
             cp -f /tmp/ds_pull/sku_cost_catalog.json config/ 2>/dev/null || true
             COUNT=$(ls -1 /tmp/ds_pull/backup_permits_*.json 2>/dev/null | wc -l)
-            echo "☁️ Hydrated ${COUNT} backup files (+ cost catalog if present) from data-store branch into config/."
+            echo "☁️ Hydrated ${COUNT} backup files (+ cost catalog) from data-store branch."
           else
             echo "ℹ️ data-store branch not initialized yet; starting from bundled config/."
           fi
@@ -118,12 +125,12 @@ jobs:
             echo "ℹ️ Oracle Cloud static proxy not active yet; using automatic Indian proxy discovery."
           fi
 
-      - name: Discover Verified Indian Proxy or Direct Connectivity
+      - name: Discover Verified Indian Proxy Pool or Direct Connectivity
         if: env.STATIC_INDIAN_PROXY != 'true'
         run: |
           python -u scripts/find_indian_proxy.py
 
-      - name: Run Permit Scraper
+      - name: Run ${{ matrix.bond }} Permit Scraper
         env:
           TZ: "Asia/Kolkata"
           IMFL_USERNAME: ${{ secrets.IMFL_USERNAME }}
@@ -134,34 +141,155 @@ jobs:
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           SCRAPER_API_KEY: ${{ secrets.SCRAPER_API_KEY }}
           INDIAN_PROXY: ${{ env.INDIAN_PROXY }}
+          INDIAN_PROXY_POOL: ${{ env.INDIAN_PROXY_POOL }}
           USE_INDIAN_PROXY: ${{ env.USE_INDIAN_PROXY }}
           STATIC_INDIAN_PROXY: ${{ env.STATIC_INDIAN_PROXY }}
           SKIP_FLY_SYNC: "1"
-          NOTIFY_FLY: ${{ github.event.client_payload.notify_fly || 'false' }}
+          NOTIFY_FLY: "false"
           PYTHONUNBUFFERED: "1"
         run: |
           TARGET_DATE="${{ github.event.client_payload.date || github.event.client_payload.target_date || github.event.inputs.date || '' }}"
-          BOND_TYPE="${{ github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH' }}"
           LOOKBACK_DAYS="${{ github.event.client_payload.lookback_days || github.event.inputs.lookback_days || '' }}"
           COST_ONLY="${{ github.event.client_payload.cost_catalog_only || github.event.inputs.cost_catalog_only || 'false' }}"
-          
-          CMD="python scripts/main_permits.py --headless --allow-partial"
+
+          mkdir -p /tmp/shard_out
+          CMD="python scripts/main_permits.py --headless --allow-partial --bond ${{ matrix.bond }}"
           if [ -n "$TARGET_DATE" ]; then
             CMD="$CMD --date $TARGET_DATE"
-          fi
-          if [ -n "$BOND_TYPE" ]; then
-            CMD="$CMD --bond $BOND_TYPE"
           fi
           if [ -n "$LOOKBACK_DAYS" ]; then
             CMD="$CMD --lookback-days $LOOKBACK_DAYS"
           fi
           if [ "$COST_ONLY" = "true" ]; then
             CMD="$CMD --cost-catalog-only"
+          else
+            CMD="$CMD --export-raw-json /tmp/shard_out/raw_${{ matrix.bond }}.json"
           fi
-          
+
+          echo "🚀 Executing parallel shard [${{ matrix.bond }}]: $CMD"
+          eval $CMD
+          cp -f config/sku_cost_catalog.json /tmp/shard_out/sku_cost_catalog_${{ matrix.bond }}.json 2>/dev/null || true
+
+      - name: Upload ${{ matrix.bond }} Shard Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-shard-${{ matrix.bond }}
+          path: |
+            /tmp/shard_out/
+            debug_screenshots/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  merge-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    needs: [scrape-bond]
+    if: always()
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Hydrate Latest Backups from GitHub data-store
+        run: |
+          if git fetch --depth=1 origin +data-store:refs/remotes/origin/data-store 2>/dev/null; then
+            mkdir -p /tmp/ds_pull
+            git archive origin/data-store | tar -x -C /tmp/ds_pull
+            cp -f /tmp/ds_pull/backup_permits_*.json config/ 2>/dev/null || true
+            cp -f /tmp/ds_pull/sku_cost_catalog.json config/ 2>/dev/null || true
+            COUNT=$(ls -1 /tmp/ds_pull/backup_permits_*.json 2>/dev/null | wc -l)
+            echo "☁️ Hydrated ${COUNT} backup files (+ cost catalog) from data-store."
+          else
+            echo "ℹ️ data-store branch not initialized yet; starting from bundled config/."
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Lightweight Merge Dependencies
+        run: |
+          pip install --quiet requests
+
+      - name: Download IMFL Shard
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: raw-shard-IMFL
+          path: /tmp/shards/IMFL
+
+      - name: Download CS Shard
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: raw-shard-CS
+          path: /tmp/shards/CS
+
+      - name: Merge Parallel Shards & Reconcile Backups
+        env:
+          TZ: "Asia/Kolkata"
+          FLY_APP_URL: ${{ secrets.FLY_APP_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          SKIP_FLY_SYNC: "1"
+          NOTIFY_FLY: ${{ github.event.client_payload.notify_fly || 'false' }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          TARGET_DATE="${{ github.event.client_payload.date || github.event.client_payload.target_date || github.event.inputs.date || '' }}"
+          LOOKBACK_DAYS="${{ github.event.client_payload.lookback_days || github.event.inputs.lookback_days || '' }}"
+          COST_ONLY="${{ github.event.client_payload.cost_catalog_only || github.event.inputs.cost_catalog_only || 'false' }}"
+
           touch /tmp/scrape_start_marker
           sleep 1
-          echo "🚀 Executing: $CMD"
+
+          # Merge any updated SKU cost catalogs from IMFL/CS shards
+          python3 - << 'PYEOF'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          import cost_catalog as cc
+          base = cc.load_cost_catalog("config")
+          merged_any = False
+          for b in ("IMFL", "CS"):
+              p = f"/tmp/shards/{b}/sku_cost_catalog_{b}.json"
+              if os.path.exists(p):
+                  tmp_dir = f"/tmp/shards/{b}"
+                  # Load directly via json and merge
+                  import json
+                  with open(p, "r", encoding="utf-8") as f:
+                      shard_cat = json.load(f) or {}
+                  cc.merge_catalogs(base, shard_cat)
+                  merged_any = True
+          if merged_any:
+              cc.save_cost_catalog("config", base)
+              print(f"💰 Merged parallel SKU cost catalogs: {len(base.get('skus', {}))} SKUs.")
+          PYEOF
+
+          if [ "$COST_ONLY" = "true" ]; then
+            echo "💰 Cost-only harvest complete; skipping permit backup merge."
+            exit 0
+          fi
+
+          SHARDS=""
+          for f in /tmp/shards/IMFL/raw_IMFL.json /tmp/shards/CS/raw_CS.json; do
+            if [ -f "$f" ]; then
+              if [ -n "$SHARDS" ]; then SHARDS="${SHARDS},${f}"; else SHARDS="${f}"; fi
+            fi
+          done
+
+          if [ -z "$SHARDS" ]; then
+            echo "❌ No parallel shard outputs found (both bond runners failed before export)."
+            exit 1
+          fi
+
+          CMD="python scripts/main_permits.py --allow-partial --merge-raw-jsons ${SHARDS} --summary-json /tmp/run_summary.json"
+          if [ -n "$TARGET_DATE" ]; then
+            CMD="$CMD --date $TARGET_DATE"
+          fi
+          if [ -n "$LOOKBACK_DAYS" ]; then
+            CMD="$CMD --lookback-days $LOOKBACK_DAYS"
+          fi
+          echo "🔀 Executing merge: $CMD"
           eval $CMD
 
       - name: Publish Updated Backups to GitHub data-store Branch
@@ -173,7 +301,6 @@ jobs:
           for PUSH_ATTEMPT in 1 2 3; do
             rm -rf /tmp/ds_stage /tmp/ds_latest
             mkdir -p /tmp/ds_stage /tmp/ds_latest
-            # Re-fetch latest data-store (+ force ref required for orphan branch) so concurrent runs never drop SKUs or newer live permits
             if git fetch --depth=1 origin +data-store:refs/remotes/origin/data-store 2>/dev/null; then
               git archive origin/data-store | tar -x -C /tmp/ds_latest 2>/dev/null || true
               if [ -f /tmp/ds_latest/sku_cost_catalog.json ] && [ -f config/sku_cost_catalog.json ]; then
@@ -184,7 +311,6 @@ jobs:
               cp -f /tmp/ds_latest/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
               echo "🛡️ Cost-only mode: preserved latest live backup_permits_*.json from origin/data-store."
             elif ls /tmp/ds_latest/backup_permits_*.json >/dev/null 2>&1; then
-              # Start from latest origin/data-store snapshot so concurrent/cron runs on other dates are never clobbered
               cp -f /tmp/ds_latest/backup_permits_*.json /tmp/ds_stage/ 2>/dev/null || true
               UPDATED_COUNT=0
               for f in config/backup_permits_*.json; do
@@ -224,12 +350,41 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Scraped JSON Artifact & Screenshots
+      - name: Upload Reconciled Backup Artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: permit-backups
+          name: scraped-permits-data
           path: |
             config/backup_permits_*.json
-            debug_screenshots/*.png
-            *.png
+            config/sku_cost_catalog.json
+            /tmp/run_summary.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Verify All Requested Bonds Succeeded (Post-Publish Guard)
+        if: always()
+        run: |
+          COST_ONLY="${{ github.event.client_payload.cost_catalog_only || github.event.inputs.cost_catalog_only || 'false' }}"
+          if [ "$COST_ONLY" = "true" ]; then
+            exit 0
+          fi
+          if [ ! -f /tmp/run_summary.json ]; then
+            echo "::error::Scrape merge summary missing; check shard logs."
+            exit 1
+          fi
+          python3 - << 'PYEOF'
+          import json, os, sys
+          req_bond = ("${{ github.event.client_payload.bond || github.event.client_payload.bond_type || github.event.inputs.bond || 'BOTH' }}").upper()
+          with open("/tmp/run_summary.json", "r", encoding="utf-8") as f:
+              s = json.load(f)
+          failed = list(s.get("failed_bonds") or [])
+          if req_bond in ("BOTH", "IMFL") and not s.get("imfl_ok") and "IMFL" not in failed:
+              failed.append("IMFL")
+          if req_bond in ("BOTH", "CS") and not s.get("cs_ok") and "CS" not in failed:
+              failed.append("CS")
+          if failed:
+              print(f"::error::Bond scrape failed for {', '.join(failed)} (any surviving bond data was already safely published to data-store).")
+              sys.exit(1)
+          print(f"✅ All requested bond(s) ({req_bond}) succeeded cleanly: {s.get('completed_indents')} completed, {s.get('pending_indents')} pending, {s.get('total_extraction_errors')} extraction errors.")
+          PYEOF

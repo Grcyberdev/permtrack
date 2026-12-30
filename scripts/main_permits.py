@@ -12,10 +12,13 @@ import time
 import argparse
 import requests
 from datetime import datetime, timedelta, timezone
-from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import WebDriverWait, Select
-from selenium.webdriver.support import expected_conditions as EC
+try:
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.keys import Keys
+    from selenium.webdriver.support.ui import WebDriverWait, Select
+    from selenium.webdriver.support import expected_conditions as EC
+except ImportError:
+    By = Keys = WebDriverWait = Select = EC = None
 
 # Add scripts directory to path to import helpers
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +52,9 @@ def parse_args():
     parser.add_argument("--cost-catalog-only", action="store_true", default=False, help="Harvest official printindent Basic & MRP costs into sku_cost_catalog.json without modifying any permit backups")
     parser.add_argument("--max-harvest-indents", type=int, default=45, help="Max printindent tabs to open per bond during cost-catalog-only harvest (avoids portal rate limits)")
     parser.add_argument("--skip-print-indent", action="store_true", default=False, help="Skip printindent cost extraction during normal scrape")
+    parser.add_argument("--export-raw-json", type=str, default="", help="Export raw scraped bond output to JSON without mutating backups (for parallel CI fan-in)")
+    parser.add_argument("--merge-raw-jsons", type=str, default="", help="Comma-separated raw JSON files to merge, reconcile, and persist (skips browser scraping)")
+    parser.add_argument("--summary-json", type=str, default="", help="Optional path to write structured run health summary JSON")
     return parser.parse_args()
 
 def set_date_input(driver, wait, elem_id, target_date):
@@ -1717,6 +1723,60 @@ def load_completed_cache(target_date, lookback_days=7, forward_days=0):
             
     return cache
 
+
+def load_pending_cache(target_date, lookback_days=7):
+    """
+    Loads verified PENDING indent SKU lines from recent backups so unchanged pending indents
+    are not repeatedly re-clicked over slow Indian proxies every 15 minutes.
+    Once a pending indent transitions to 'Pass Issued', it is NOT in completed_cache and will
+    automatically undergo full Form-34 + Transport Permit modal + printindent extraction.
+    """
+    cache = {}
+    seen_indents = set()
+    config_dir = automation_utils.get_data_dir()
+    for d_offset in range(0, max(1, int(lookback_days)) + 1):
+        dt = target_date - timedelta(days=d_offset)
+        d_str = dt.strftime("%Y%m%d")
+        fpath = os.path.join(config_dir, f"backup_permits_{d_str}_000000.json")
+        if not os.path.exists(fpath) and d_offset == 0:
+            latest_fpath = os.path.join(config_dir, "backup_permits_latest.json")
+            if os.path.exists(latest_fpath):
+                fpath = latest_fpath
+        if not os.path.exists(fpath):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                recs = json.load(f) or []
+            file_pending = {}
+            for r in recs:
+                if str(r.get("Status", "")).upper() != "PENDING":
+                    continue
+                pname = str(r.get("Product Name") or "").strip().upper()
+                if not pname or pname in ("EXTRACTION_FAILED", "UNKNOWN") or r.get("extraction_error"):
+                    continue
+                if not (float(r.get("Cases") or 0) > 0 or int(r.get("Bottles") or 0) > 0 or float(r.get("Total MRP") or 0) > 0):
+                    continue
+                ind = (r.get("Indent Number") or "").strip()
+                pmt = (r.get("Permit Number") or "").strip()
+                key = ind or pmt
+                if key:
+                    file_pending.setdefault(key, []).append(r)
+            for key, items in file_pending.items():
+                ind_k = (items[0].get("Indent Number") or "").strip()
+                pmt_k = (items[0].get("Permit Number") or "").strip()
+                if (ind_k and ind_k in seen_indents) or (pmt_k and pmt_k in seen_indents):
+                    continue
+                if ind_k:
+                    cache[ind_k] = items
+                    seen_indents.add(ind_k)
+                if pmt_k:
+                    cache[pmt_k] = items
+                    seen_indents.add(pmt_k)
+        except Exception:
+            pass
+    return cache
+
+
 def scrape_permits_from_stock_dispatch(
     driver,
     wait,
@@ -1725,6 +1785,7 @@ def scrape_permits_from_stock_dispatch(
     status_filter="Pending",
     lookback_days=7,
     completed_cache=None,
+    pending_cache=None,
     cost_catalog=None,
     scrape_print_indent=True,
     cost_catalog_only=False,
@@ -1801,18 +1862,29 @@ def scrape_permits_from_stock_dispatch(
             print(f"   ⚠️ Could not read DataTables info text: {e_info}")
             
         page_num = 1
+        total_rows_seen = 0
         while True:
             table_body = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#my-table-sorter tbody, table.dataTable tbody, table tbody")))
             rows = table_body.find_elements(By.TAG_NAME, "tr")
+
+            # Completeness guard: if portal reports >10 entries but page 1 still shows only 10 rows,
+            # retry setting DataTables page length to 100 once before paginating.
+            if page_num == 1 and expected_total_entries and expected_total_entries > 10 and len(rows) == 10:
+                print(f"   ⚠️ Page 1 returned only 10 rows despite {expected_total_entries} total entries; retrying page size 100...")
+                set_table_page_size_100(driver)
+                table_body = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#my-table-sorter tbody, table.dataTable tbody, table tbody")))
+                rows = table_body.find_elements(By.TAG_NAME, "tr")
             
             if not rows or "No results" in rows[0].text or rows[0].text.strip() == "":
                 print(f"   ℹ️ No {status_filter.lower()} permits found on page {page_num}.")
                 break
                 
             num_rows = len(rows)
+            total_rows_seen += num_rows
             print(f"   📊 Processing page {page_num}: {num_rows} rows found.")
             
             failed_modal_rows = []
+            rows_to_scrape = list(range(num_rows))
 
             # Fast path for dedicated Cost Catalog Harvest: read all row IDs on page in ONE JS call
             # so already-priced indents are skipped in <10ms instead of sleeping in purge_all_modals per row.
@@ -1899,10 +1971,108 @@ def scrape_permits_from_stock_dispatch(
                         print(f"   ⚠️ [Cost Harvest] Error on {indent_num}: {e_hc}")
                 if skipped_page:
                     print(f"   ⚡ [Cost Harvest] Page {page_num}: fast-skipped {skipped_page} already-priced indents.")
-                num_rows = 0  # Skip standard Pass 1 loop below
+                rows_to_scrape = []  # Skip standard Pass 1 loop below
+            else:
+                # 1-JS-Call Fast Table Scan: resolve all cached completed/pending rows in <10ms
+                # without per-row purge_all_modals() sleeps or Selenium RPC thrashing.
+                fast_meta = driver.execute_script("""
+                    const tb = document.querySelector('#my-table-sorter tbody, table.dataTable tbody, table tbody');
+                    if (!tb) return [];
+                    return Array.from(tb.querySelectorAll('tr')).map((tr, idx) => {
+                        const tds = Array.from(tr.querySelectorAll('td'));
+                        if (tds.length < 5) return null;
+                        const lastIdx = tds.length - 1;
+                        const f34Cells = [tds[9], tds[lastIdx]].filter(Boolean);
+                        const hasF34 = f34Cells.some(td => !!td.querySelector("a[href*='form34'], a[onclick*='form34'], button.print, button[onclick*='form34'], i.print, i[class*='print']"));
+                        return {
+                            idx,
+                            indent: (tds[1] ? tds[1].innerText : '').trim(),
+                            permit: (tds[2] ? tds[2].innerText : '').trim(),
+                            tp: (tds[3] ? tds[3].innerText : '').trim(),
+                            retailer_name: (tds[4] ? tds[4].innerText : '').trim(),
+                            retailer_code: (tds[5] ? tds[5].innerText : '').trim(),
+                            created_on: (tds[7] ? tds[7].innerText : '').trim(),
+                            has_f34: hasF34
+                        };
+                    }).filter(Boolean);
+                """) or []
+                if fast_meta:
+                    needed_indices = []
+                    fast_cached_completed = 0
+                    fast_cached_pending = 0
+                    fast_skipped_dispatched = 0
+                    is_completed_mode = (status_filter == "Pass Issued")
+                    for m in fast_meta:
+                        idx_m = int(m["idx"])
+                        ind_m = m.get("indent") or ""
+                        pmt_m = m.get("permit") or ""
+                        tp_m = m.get("tp") or ""
+                        has_tp_m = bool(tp_m and tp_m.upper().startswith("TP"))
+                        has_f34_m = bool(m.get("has_f34"))
+                        if not ind_m and not pmt_m:
+                            continue
+                        if not is_completed_mode and (has_tp_m or has_f34_m):
+                            fast_skipped_dispatched += 1
+                            continue
+                        if is_completed_mode:
+                            c_items = (completed_cache or {}).get(ind_m) or (completed_cache or {}).get(pmt_m)
+                            if (
+                                c_items
+                                and is_form34_verified_indent(c_items)
+                                and not has_bl_quantity_mismatch(c_items)
+                                and all(it.get("Product Name") and (it.get("Cases", 0) > 0 or it.get("Bottles", 0) > 0 or it.get("Total MRP", 0) > 0) for it in c_items)
+                            ):
+                                needs_cost = (
+                                    scrape_print_indent
+                                    and cost_catalog is not None
+                                    and ind_m
+                                    and ind_m not in harvested_indents
+                                    and _needs_cost_refresh(c_items, cost_catalog, max_age_days=14, brand_aliases=brand_aliases)
+                                )
+                                if not needs_cost:
+                                    results.extend(c_items)
+                                    fast_cached_completed += 1
+                                    continue
+                        else:
+                            p_items = (pending_cache or {}).get(ind_m) or (pending_cache or {}).get(pmt_m)
+                            if (
+                                p_items
+                                and all(it.get("Product Name") and not it.get("extraction_error") and (float(it.get("Cases") or 0) > 0 or int(it.get("Bottles") or 0) > 0 or float(it.get("Total MRP") or 0) > 0) for it in p_items)
+                            ):
+                                needs_cost_p = (
+                                    scrape_print_indent
+                                    and cost_catalog is not None
+                                    and ind_m
+                                    and ind_m not in harvested_indents
+                                    and _needs_cost_refresh(p_items, cost_catalog, max_age_days=14, brand_aliases=brand_aliases)
+                                )
+                                if not needs_cost_p:
+                                    refreshed_p = []
+                                    for pit in p_items:
+                                        pcopy = dict(pit)
+                                        pcopy["Date"] = target_date.strftime("%d-%b-%Y")
+                                        pcopy["Status"] = "PENDING"
+                                        if m.get("retailer_name"):
+                                            pcopy["Retailer Name"] = m["retailer_name"]
+                                        if m.get("retailer_code"):
+                                            pcopy["Retailer Code"] = m["retailer_code"]
+                                        if m.get("created_on"):
+                                            pcopy["Application Date"] = m["created_on"]
+                                        refreshed_p.append(pcopy)
+                                    results.extend(refreshed_p)
+                                    fast_cached_pending += 1
+                                    continue
+                        needed_indices.append(idx_m)
+                    rows_to_scrape = needed_indices
+                    if fast_cached_completed or fast_cached_pending or fast_skipped_dispatched:
+                        print(
+                            f"   ⚡ [Fast Scan] Page {page_num}: cached_completed={fast_cached_completed}, "
+                            f"cached_pending={fast_cached_pending}, skipped_already_dispatched={fast_skipped_dispatched}, "
+                            f"live_extract_needed={len(rows_to_scrape)}/{num_rows}."
+                        )
             
-            # Pass 1: Parse table rows on current page
-            for i in range(num_rows):
+            # Pass 1: Parse only table rows requiring live portal extraction
+            for i in rows_to_scrape:
                 try:
                     # Guarantee browser is on main window and extra tabs are cleaned
                     while len(driver.window_handles) > 1:
@@ -2463,6 +2633,12 @@ def scrape_permits_from_stock_dispatch(
             else:
                 print(f"   ✅ Reached final page ({page_num}) for {status_label}.")
                 break
+
+        if expected_total_entries and not cost_catalog_only and total_rows_seen < expected_total_entries:
+            msg_comp = f"[{bond_type}] {status_filter}: portal reported {expected_total_entries} entries, but only {total_rows_seen} rows were traversed."
+            print(f"   ⚠️ Completeness warning: {msg_comp}")
+            if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+                print(f"::warning::{msg_comp}")
                 
     except Exception as e:
         print(f"   ❌ Error scraping {status_label}: {e}")
@@ -2470,13 +2646,18 @@ def scrape_permits_from_stock_dispatch(
         
     return results, scrape_success, extraction_errors_count
 
+
+_DEAD_INDIAN_PROXIES = set()
+
+
 def ensure_active_proxy(force_refresh=False):
     """
     Verifies that the configured Indian proxy is alive and responsive to the Assam Excise portal.
-    If the proxy is dead or force_refresh is True, dynamically discovers and rotates to a fresh Indian proxy.
+    On rotation, pops the next pre-verified proxy from INDIAN_PROXY_POOL in ~1s instead of
+    rescanning 600 proxy candidates every time; only rescans if the pool is exhausted.
     """
     if os.environ.get("USE_INDIAN_PROXY") == "true" and find_indian_proxy:
-        current_proxy = os.environ.get("INDIAN_PROXY")
+        current_proxy = (os.environ.get("INDIAN_PROXY") or "").strip()
         is_static = os.environ.get("STATIC_INDIAN_PROXY") == "true"
         if current_proxy and (not force_refresh or is_static):
             try:
@@ -2485,14 +2666,37 @@ def ensure_active_proxy(force_refresh=False):
                     tag = "Static Oracle Indian proxy" if is_static else "Indian proxy"
                     print(f"   🎯 {tag} is healthy ({current_proxy}, latency: {res[1]:.2f}s)")
                     return current_proxy
-            except Exception: pass
+            except Exception:
+                pass
             print(f"   ⚠️ Current Indian proxy ({current_proxy}) is unresponsive or timed out.")
             if is_static:
                 os.environ["STATIC_INDIAN_PROXY"] = "false"
+            else:
+                _DEAD_INDIAN_PROXIES.add(current_proxy)
+        elif current_proxy and force_refresh and not is_static:
+            _DEAD_INDIAN_PROXIES.add(current_proxy)
 
-        print("   🔄 Discovering fresh live Indian proxy...")
+        # Fast path: pop next healthy candidate from pre-verified INDIAN_PROXY_POOL
+        raw_pool = [p.strip() for p in os.environ.get("INDIAN_PROXY_POOL", "").split(",") if p.strip()]
+        remaining = [p for p in raw_pool if p not in _DEAD_INDIAN_PROXIES and p != current_proxy]
+        while remaining:
+            cand = remaining.pop(0)
+            os.environ["INDIAN_PROXY_POOL"] = ",".join(remaining)
+            try:
+                res = find_indian_proxy.verify_single_proxy(cand, max_time=6)
+                if res:
+                    os.environ["INDIAN_PROXY"] = cand
+                    print(f"   ⚡ Fast-rotated from pre-verified pool to {cand} (latency: {res[1]:.2f}s, {len(remaining)} left in pool)")
+                    return cand
+            except Exception:
+                pass
+            _DEAD_INDIAN_PROXIES.add(cand)
+
+        print("   🔄 Pre-verified proxy pool exhausted; discovering fresh live Indian proxy pool...")
         try:
-            new_proxy = find_indian_proxy.find_working_indian_proxy(max_candidates=150, max_workers=30)
+            new_proxy = find_indian_proxy.find_working_indian_proxy(
+                max_candidates=180, max_workers=35, exclude=_DEAD_INDIAN_PROXIES
+            )
             if new_proxy:
                 os.environ["INDIAN_PROXY"] = new_proxy
                 print(f"   🏆 Rotated to fresh Indian proxy: {new_proxy}")
@@ -2511,6 +2715,7 @@ def run_scraper_for_credentials(
     lookback_days=7,
     dispatched_lookback=2,
     completed_cache=None,
+    pending_cache=None,
     cost_catalog=None,
     scrape_print_indent=True,
     cost_catalog_only=False,
@@ -2544,6 +2749,9 @@ def run_scraper_for_credentials(
                 try: driver.quit()
                 except: pass
                 continue
+
+            # Block non-essential images/fonts/analytics after captcha login to speed up heavy portal pages
+            automation_utils.enable_fast_asset_blocking(driver)
                 
             skip_historical_pending = (
                 cost_catalog_only
@@ -2556,6 +2764,7 @@ def run_scraper_for_credentials(
                 p_recs, p_ok, p_errs = scrape_permits_from_stock_dispatch(
                     driver, wait, target_date, bond_type, status_filter="Pending",
                     lookback_days=lookback_days, completed_cache=completed_cache,
+                    pending_cache=pending_cache,
                     cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
                     cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents,
                     max_harvest_indents=max_harvest_indents
@@ -2564,6 +2773,7 @@ def run_scraper_for_credentials(
                 driver, wait, target_date, bond_type, status_filter="Pass Issued",
                 lookback_days=(lookback_days if cost_catalog_only else dispatched_lookback),
                 completed_cache=completed_cache,
+                pending_cache=pending_cache,
                 cost_catalog=cost_catalog, scrape_print_indent=scrape_print_indent,
                 cost_catalog_only=cost_catalog_only, harvested_indents=harvested_indents,
                 max_harvest_indents=max_harvest_indents
@@ -2687,12 +2897,16 @@ def main():
         lookback_days=args.lookback_days,
         forward_days=(4 if args.cost_catalog_only else 0),
     )
+    pending_cache = load_pending_cache(
+        target_date,
+        lookback_days=args.lookback_days,
+    )
     backup_dir = automation_utils.get_data_dir()
     os.makedirs(backup_dir, exist_ok=True)
     cost_catalog = cost_cat.load_cost_catalog(backup_dir)
     initial_cost_count = len(cost_catalog.get("skus", {}))
     scrape_print_indent = not args.skip_print_indent
-    print(f"💰 Loaded SKU Cost Catalog: {initial_cost_count} priced SKUs | printindent scraping: {'ON' if scrape_print_indent else 'OFF'}{' (COST HARVEST ONLY)' if args.cost_catalog_only else ''}")
+    print(f"💰 Loaded SKU Cost Catalog: {initial_cost_count} priced SKUs | cached pending indents: {len(pending_cache)} | printindent scraping: {'ON' if scrape_print_indent else 'OFF'}{' (COST HARVEST ONLY)' if args.cost_catalog_only else ''}")
     
     all_pending = []
     all_completed = []
@@ -2705,52 +2919,118 @@ def main():
     cs_ok = False
     cs_success = False
     failed_bonds = []
-    
-    if args.bond in ["IMFL", "BOTH"]:
-        imfl_attempted = True
-        if imfl_user and imfl_pass:
-            ensure_active_proxy()
-            p, c, ok, errs = run_scraper_for_credentials(
-                imfl_user, imfl_pass, target_date, "IMFL", args.headless,
-                lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
-                completed_cache=completed_cache, cost_catalog=cost_catalog,
-                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only,
-                max_harvest_indents=args.max_harvest_indents
-            )
-            all_pending.extend(p)
-            all_completed.extend(c)
-            total_extraction_errors += errs
-            imfl_ok = ok
-            imfl_success = ok and errs == 0
-            if not ok:
-                failed_bonds.append("IMFL")
-            if not ok or errs > 0:
+
+    if args.merge_raw_jsons:
+        shard_paths = [p.strip() for p in args.merge_raw_jsons.split(",") if p.strip()]
+        print(f"🔀 Merging {len(shard_paths)} parallel bond shard(s): {shard_paths}")
+        brand_aliases = cost_cat.load_brand_aliases_file(backup_dir)
+        for sp in shard_paths:
+            if not os.path.exists(sp):
+                print(f"   ⚠️ Shard file missing (runner may have failed early): {sp}")
+                continue
+            try:
+                with open(sp, "r", encoding="utf-8") as sf:
+                    shard = json.load(sf) or {}
+                all_pending.extend(shard.get("all_pending") or [])
+                all_completed.extend(shard.get("all_completed") or [])
+                total_extraction_errors += int(shard.get("total_extraction_errors") or 0)
+                if shard.get("imfl_attempted"):
+                    imfl_attempted = True
+                    imfl_ok = imfl_ok or bool(shard.get("imfl_ok"))
+                    imfl_success = imfl_success or bool(shard.get("imfl_success"))
+                if shard.get("cs_attempted"):
+                    cs_attempted = True
+                    cs_ok = cs_ok or bool(shard.get("cs_ok"))
+                    cs_success = cs_success or bool(shard.get("cs_success"))
+                for fb in (shard.get("failed_bonds") or []):
+                    if fb not in failed_bonds:
+                        failed_bonds.append(fb)
+                if shard.get("has_errors"):
+                    has_errors = True
+                shard_skus = (shard.get("cost_catalog_skus") or {})
+                if isinstance(shard_skus, dict) and shard_skus:
+                    for sk_k, sk_item in shard_skus.items():
+                        if isinstance(sk_item, dict):
+                            cost_cat.upsert_print_indent_lines(
+                                cost_catalog, [sk_item],
+                                indent_number=sk_item.get("last_indent", ""),
+                                indent_date=sk_item.get("last_seen_date", ""),
+                                brand_aliases=brand_aliases,
+                            )
+            except Exception as e_sh:
+                print(f"   ⚠️ Failed reading shard {sp}: {e_sh}")
                 has_errors = True
-        else:
-            print("⚠️ Skipping IMFL: Credentials not configured.")
-            
-    if args.bond in ["CS", "BOTH"]:
-        cs_attempted = True
-        if cs_user and cs_pass:
-            ensure_active_proxy()
-            p, c, ok, errs = run_scraper_for_credentials(
-                cs_user, cs_pass, target_date, "CS", args.headless,
-                lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
-                completed_cache=completed_cache, cost_catalog=cost_catalog,
-                scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only,
-                max_harvest_indents=args.max_harvest_indents
-            )
-            all_pending.extend(p)
-            all_completed.extend(c)
-            total_extraction_errors += errs
-            cs_ok = ok
-            cs_success = ok and errs == 0
-            if not ok:
-                failed_bonds.append("CS")
-            if not ok or errs > 0:
-                has_errors = True
-        else:
-            print("⚠️ Skipping Country Spirit: Credentials not configured.")
+    else:
+        if args.bond in ["IMFL", "BOTH"]:
+            imfl_attempted = True
+            if imfl_user and imfl_pass:
+                ensure_active_proxy()
+                p, c, ok, errs = run_scraper_for_credentials(
+                    imfl_user, imfl_pass, target_date, "IMFL", args.headless,
+                    lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
+                    completed_cache=completed_cache, pending_cache=pending_cache, cost_catalog=cost_catalog,
+                    scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only,
+                    max_harvest_indents=args.max_harvest_indents
+                )
+                all_pending.extend(p)
+                all_completed.extend(c)
+                total_extraction_errors += errs
+                imfl_ok = ok
+                imfl_success = ok and errs == 0
+                if not ok:
+                    failed_bonds.append("IMFL")
+                if not ok or errs > 0:
+                    has_errors = True
+            else:
+                print("⚠️ Skipping IMFL: Credentials not configured.")
+                
+        if args.bond in ["CS", "BOTH"]:
+            cs_attempted = True
+            if cs_user and cs_pass:
+                ensure_active_proxy()
+                p, c, ok, errs = run_scraper_for_credentials(
+                    cs_user, cs_pass, target_date, "CS", args.headless,
+                    lookback_days=args.lookback_days, dispatched_lookback=args.dispatched_lookback,
+                    completed_cache=completed_cache, pending_cache=pending_cache, cost_catalog=cost_catalog,
+                    scrape_print_indent=scrape_print_indent, cost_catalog_only=args.cost_catalog_only,
+                    max_harvest_indents=args.max_harvest_indents
+                )
+                all_pending.extend(p)
+                all_completed.extend(c)
+                total_extraction_errors += errs
+                cs_ok = ok
+                cs_success = ok and errs == 0
+                if not ok:
+                    failed_bonds.append("CS")
+                if not ok or errs > 0:
+                    has_errors = True
+            else:
+                print("⚠️ Skipping Country Spirit: Credentials not configured.")
+
+        if args.export_raw_json:
+            os.makedirs(os.path.dirname(os.path.abspath(args.export_raw_json)), exist_ok=True)
+            shard_payload = {
+                "bond": args.bond,
+                "target_date": date_str,
+                "all_pending": all_pending,
+                "all_completed": all_completed,
+                "failed_bonds": failed_bonds,
+                "total_extraction_errors": total_extraction_errors,
+                "has_errors": has_errors,
+                "imfl_attempted": imfl_attempted,
+                "imfl_ok": imfl_ok,
+                "imfl_success": imfl_success,
+                "cs_attempted": cs_attempted,
+                "cs_ok": cs_ok,
+                "cs_success": cs_success,
+                "cost_catalog_skus": cost_catalog.get("skus", {}),
+            }
+            with open(args.export_raw_json, "w", encoding="utf-8") as ef:
+                json.dump(shard_payload, ef)
+            print(f"📤 Exported raw {args.bond} shard to {args.export_raw_json} (pending={len(all_pending)}, completed={len(all_completed)}, failed={failed_bonds}).")
+            if failed_bonds and os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+                print(f"::warning::Bond scrape failed in shard: {', '.join(failed_bonds)}")
+            return
 
     # Save updated SKU Cost Catalog atomically (never touches backup_permits_*.json)
     final_cost_count = len(cost_catalog.get("skus", {}))
@@ -2993,6 +3273,46 @@ def main():
     upload_results_to_server(reconciled_records, target_date=target_date, has_errors=has_errors, failed_bonds=failed_bonds)
     if final_cost_count > 0:
         upload_cost_catalog_to_server(cost_catalog)
+
+    # Write structured health summary (GitHub Job Summary + optional JSON) so single-bond failures are never silent
+    summary_obj = {
+        "target_date": date_str,
+        "imfl_attempted": imfl_attempted,
+        "imfl_ok": imfl_ok,
+        "cs_attempted": cs_attempted,
+        "cs_ok": cs_ok,
+        "failed_bonds": failed_bonds,
+        "total_extraction_errors": total_extraction_errors,
+        "pending_indents": recon_summary["unique_pending_indents_count"],
+        "completed_indents": recon_summary["unique_completed_indents_count"],
+        "cost_catalog_skus": final_cost_count,
+    }
+    if args.summary_json:
+        try:
+            with open(args.summary_json, "w", encoding="utf-8") as sjf:
+                json.dump(summary_obj, sjf, indent=2)
+        except Exception:
+            pass
+    gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if gh_summary:
+        try:
+            imfl_badge = ("✅ OK" if imfl_ok else "❌ FAILED") if imfl_attempted else "⏭️ Skipped"
+            cs_badge = ("✅ OK" if cs_ok else "❌ FAILED") if cs_attempted else "⏭️ Skipped"
+            with open(gh_summary, "a", encoding="utf-8") as gs:
+                gs.write(
+                    f"### PermTrack Scrape Summary ({date_str})\n"
+                    f"| Metric | Value |\n|---|---|\n"
+                    f"| IMFL Bond | {imfl_badge} |\n"
+                    f"| CS Bond | {cs_badge} |\n"
+                    f"| Completed Dispatches | {recon_summary['unique_completed_indents_count']} indents |\n"
+                    f"| Active Pending Indents | {recon_summary['unique_pending_indents_count']} indents |\n"
+                    f"| Extraction Errors | {total_extraction_errors} |\n"
+                    f"| SKU Cost Catalog | {final_cost_count} SKUs |\n\n"
+                )
+        except Exception:
+            pass
+    if failed_bonds and os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+        print(f"::warning::Partial scrape — failed bond(s): {', '.join(failed_bonds)}. Surviving bond data was preserved and published.")
             
     if has_errors and not args.allow_partial:
         err_details = []
