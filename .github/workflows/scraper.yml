@@ -67,7 +67,44 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Setup Oracle Cloud Static Indian SSH Proxy Tunnel (Optional)
+        env:
+          ORACLE_PROXY_HOST: ${{ secrets.ORACLE_PROXY_HOST }}
+          ORACLE_PROXY_USER: ${{ secrets.ORACLE_PROXY_USER }}
+          ORACLE_PROXY_SSH_KEY: ${{ secrets.ORACLE_PROXY_SSH_KEY }}
+        run: |
+          if [ -n "$ORACLE_PROXY_HOST" ] && [ -n "$ORACLE_PROXY_SSH_KEY" ]; then
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            printf '%s\n' "$ORACLE_PROXY_SSH_KEY" > ~/.ssh/oracle_proxy_id
+            chmod 600 ~/.ssh/oracle_proxy_id
+            PROXY_USER="${ORACLE_PROXY_USER:-ubuntu}"
+            if ssh -fN -D 127.0.0.1:1080 \
+              -i ~/.ssh/oracle_proxy_id \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ExitOnForwardFailure=yes \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=3 \
+              -o ConnectTimeout=10 \
+              "${PROXY_USER}@${ORACLE_PROXY_HOST}"; then
+              sleep 2
+              if curl -k -s -L --connect-timeout 6 -m 12 --proxy socks5h://127.0.0.1:1080 "https://stateexcise.assam.gov.in/index.php/site/login" | grep -qiE "assam|excise|loginform|logincaptcha"; then
+                echo "✅ Oracle Cloud India SSH SOCKS5 tunnel verified (socks5://127.0.0.1:1080 -> ${ORACLE_PROXY_HOST})."
+                echo "INDIAN_PROXY=socks5://127.0.0.1:1080" >> $GITHUB_ENV
+                echo "USE_INDIAN_PROXY=true" >> $GITHUB_ENV
+                echo "STATIC_INDIAN_PROXY=true" >> $GITHUB_ENV
+              else
+                echo "⚠️ Oracle SSH tunnel opened but portal check failed; falling back to public Indian proxy discovery."
+              fi
+            else
+              echo "⚠️ Could not establish Oracle SSH tunnel; falling back to public Indian proxy discovery."
+            fi
+          else
+            echo "ℹ️ ORACLE_PROXY_HOST / ORACLE_PROXY_SSH_KEY not configured; using automatic Indian proxy discovery."
+          fi
+
       - name: Discover Verified Indian Proxy or Direct Connectivity
+        if: env.STATIC_INDIAN_PROXY != 'true'
         run: |
           python -u scripts/find_indian_proxy.py
 
@@ -83,6 +120,7 @@ jobs:
           SCRAPER_API_KEY: ${{ secrets.SCRAPER_API_KEY }}
           INDIAN_PROXY: ${{ env.INDIAN_PROXY }}
           USE_INDIAN_PROXY: ${{ env.USE_INDIAN_PROXY }}
+          STATIC_INDIAN_PROXY: ${{ env.STATIC_INDIAN_PROXY }}
           SKIP_FLY_SYNC: "1"
           NOTIFY_FLY: ${{ github.event.client_payload.notify_fly || 'false' }}
           PYTHONUNBUFFERED: "1"

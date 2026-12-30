@@ -735,6 +735,11 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
 
         if print_window and print_window != main_window:
             driver.switch_to.window(print_window)
+            # Cap printindent tab page-load timeout to 30s so a stalled tab cannot hang 180s
+            try:
+                driver.set_page_load_timeout(30)
+            except Exception:
+                pass
             # Wait up to 20s for printindent table to load over Indian proxy
             t_wait = time.time()
             ready = False
@@ -842,6 +847,8 @@ def open_and_parse_print_indent(driver, wait, indent_num, cols, bond_type="", in
             pass
         try:
             driver.switch_to.window(main_window)
+            restore_timeout = 120 if os.environ.get("STATIC_INDIAN_PROXY") == "true" else 65
+            driver.set_page_load_timeout(restore_timeout)
         except Exception:
             pass
         purge_all_modals(driver)
@@ -2470,14 +2477,18 @@ def ensure_active_proxy(force_refresh=False):
     """
     if os.environ.get("USE_INDIAN_PROXY") == "true" and find_indian_proxy:
         current_proxy = os.environ.get("INDIAN_PROXY")
-        if current_proxy and not force_refresh:
+        is_static = os.environ.get("STATIC_INDIAN_PROXY") == "true"
+        if current_proxy and (not force_refresh or is_static):
             try:
                 res = find_indian_proxy.verify_single_proxy(current_proxy)
                 if res:
-                    print(f"   🎯 Indian proxy is healthy ({current_proxy}, latency: {res[1]:.2f}s)")
+                    tag = "Static Oracle Indian proxy" if is_static else "Indian proxy"
+                    print(f"   🎯 {tag} is healthy ({current_proxy}, latency: {res[1]:.2f}s)")
                     return current_proxy
             except Exception: pass
             print(f"   ⚠️ Current Indian proxy ({current_proxy}) is unresponsive or timed out.")
+            if is_static:
+                os.environ["STATIC_INDIAN_PROXY"] = "false"
 
         print("   🔄 Discovering fresh live Indian proxy...")
         try:

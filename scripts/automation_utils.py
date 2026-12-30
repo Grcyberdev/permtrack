@@ -75,15 +75,23 @@ def navigate_to_url_with_retry(driver, url, max_retries=5, wait_time=5, page_loa
         "err_proxy_connection_failed",
     )
 
-    if page_load_timeout is None:
-        # Use 60s timeout for login page so dead/blocked connections fail fast,
-        # and 180s for heavy authenticated portal queries (e.g. IMFL stockdispatch).
-        page_load_timeout = 60 if "site/login" in (url or "").lower() else 180
-
     using_indian_proxy = (
         os.environ.get("USE_INDIAN_PROXY") == "true"
         or bool(os.environ.get("INDIAN_PROXY"))
     )
+    using_static_proxy = os.environ.get("STATIC_INDIAN_PROXY") == "true"
+    using_public_indian_proxy = using_indian_proxy and not using_static_proxy
+
+    if page_load_timeout is None:
+        if using_public_indian_proxy:
+            # Fail fast on flaky public Indian proxies instead of hanging 180s x 5
+            page_load_timeout = 45 if "site/login" in (url or "").lower() else 65
+        else:
+            # Static Indian proxy / direct: 60s for login, 120s for heavy stockdispatch queries
+            page_load_timeout = 60 if "site/login" in (url or "").lower() else 120
+
+    if using_public_indian_proxy and max_retries > 2:
+        max_retries = 2
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -122,8 +130,12 @@ def navigate_to_url_with_retry(driver, url, max_retries=5, wait_time=5, page_loa
             if any(pat in error_msg for pat in retryable_patterns):
                 print(f"   ⚠️ Navigation failed (Attempt {attempt}/{max_retries}): {str(e).splitlines()[0] if str(e) else e}")
 
-                # Fail fast on dead Indian proxy tunnels so caller rotates proxy immediately
-                if using_indian_proxy and any(fp in error_msg for fp in fatal_proxy_patterns):
+                # Fail fast on dead public Indian proxy tunnels so caller rotates proxy immediately
+                if using_public_indian_proxy and (
+                    any(fp in error_msg for fp in fatal_proxy_patterns)
+                    or "chrome error page" in error_msg
+                    or "err_connection_reset" in error_msg
+                ):
                     if attempt >= 2:
                         print("   🚨 Dead Indian proxy tunnel detected; aborting retries immediately for proxy rotation.")
                         raise e
