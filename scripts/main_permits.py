@@ -1777,6 +1777,181 @@ def load_pending_cache(target_date, lookback_days=7):
     return cache
 
 
+FORM_SCHEMA_FILENAME = "stockdispatch_form_schema.json"
+
+
+def capture_stockdispatch_form_schema(driver, config_dir):
+    """
+    Learns and persists the non-secret HTML form schema (action, method, input names)
+    for the Indentlist?param=stockdispatch Search form so future runs (especially heavy IMFL)
+    can submit filtered date POSTs directly from /dashboard and bypass the 140s unfiltered GET.
+    """
+    try:
+        schema = driver.execute_script("""
+            const dp = document.getElementById('datepicker');
+            const dp1 = document.getElementById('datepicker1');
+            const st = document.getElementById('status');
+            if (!dp || !dp1 || !st) return null;
+            const form = dp.closest('form') || st.closest('form');
+            if (!form) return null;
+            const method = (form.getAttribute('method') || 'POST').toUpperCase();
+            const action = form.getAttribute('action') || window.location.href;
+            const submitBtn = form.querySelector("button[type='submit'], input[type='submit'], button");
+            let csrfName = '';
+            const extraFields = {};
+            form.querySelectorAll("input[type='hidden']").forEach(el => {
+                if (!el.name) return;
+                if (el.name.toLowerCase().includes('csrf') || el.name.toLowerCase().includes('token')) {
+                    csrfName = el.name;
+                } else {
+                    extraFields[el.name] = el.value || '';
+                }
+            });
+            return {
+                action: action,
+                method: method,
+                from_name: dp.name || '',
+                to_name: dp1.name || '',
+                status_name: st.name || '',
+                submit_name: submitBtn ? (submitBtn.name || '') : '',
+                submit_value: submitBtn ? (submitBtn.value || '') : '',
+                csrf_name: csrfName,
+                extra_fields: extraFields,
+                has_onsubmit: !!(form.getAttribute('onsubmit') || '').trim(),
+                btn_onclick: submitBtn ? (submitBtn.getAttribute('onclick') || '') : ''
+            };
+        """)
+        if not schema or not schema.get("from_name") or not schema.get("to_name") or not schema.get("status_name"):
+            return None
+        os.makedirs(config_dir, exist_ok=True)
+        out_path = os.path.join(config_dir, FORM_SCHEMA_FILENAME)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(schema, f, indent=2)
+        print(f"   🧠 Saved stockdispatch Search form schema ({schema['method']} {schema['from_name']}/{schema['to_name']}/{schema['status_name']}).")
+        return schema
+    except Exception:
+        return None
+
+
+def try_direct_filtered_stockdispatch_submit(driver, wait, dispatch_url, start_date, end_date, status_filter, config_dir):
+    """
+    Submits a pre-filtered Search form directly from /dashboard using the learned
+    stockdispatch_form_schema.json so IMFL bypasses the 135-145s unfiltered default GET.
+    Returns True if the filtered stockdispatch results table loaded cleanly; False to fall back.
+    """
+    schema_path = os.path.join(config_dir, FORM_SCHEMA_FILENAME)
+    if not os.path.exists(schema_path):
+        return False
+    try:
+        with open(schema_path, "r", encoding="utf-8") as f:
+            schema = json.load(f) or {}
+    except Exception:
+        return False
+
+    from_name = (schema.get("from_name") or "").strip()
+    to_name = (schema.get("to_name") or "").strip()
+    status_name = (schema.get("status_name") or "").strip()
+    if not (from_name and to_name and status_name):
+        return False
+    # If portal uses a custom JS onclick handler that doesn't submit a real form, fall back safely
+    btn_onclick = (schema.get("btn_onclick") or "").lower()
+    if btn_onclick and "submit" not in btn_onclick and "return" not in btn_onclick:
+        return False
+
+    csrf_name = (schema.get("csrf_name") or "").strip()
+    csrf_val = ""
+    if csrf_name:
+        try:
+            csrf_val = driver.execute_script("""
+                const name = arguments[0];
+                const inp = document.querySelector(`input[name="${name}"]`);
+                if (inp && inp.value) return inp.value;
+                const meta = document.querySelector(`meta[name="${name}"], meta[name="csrf-token"]`);
+                if (meta && meta.content) return meta.content;
+                const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '=([^;]+)'));
+                return m ? decodeURIComponent(m[1]) : '';
+            """, csrf_name) or ""
+        except Exception:
+            csrf_val = ""
+        if not csrf_val:
+            return False
+
+    status_val = "Pass_Issued" if status_filter == "Pass Issued" else ("P" if status_filter == "Pending" else "all")
+    from_str = start_date.strftime("%d-%b-%Y")
+    to_str = end_date.strftime("%d-%b-%Y")
+    action_url = (schema.get("action") or "").strip() or dispatch_url
+    if action_url.startswith("/"):
+        base = dispatch_url.split("/index.php")[0] if "/index.php" in dispatch_url else "https://stateexcise.assam.gov.in"
+        action_url = base.rstrip("/") + action_url
+    method = (schema.get("method") or "POST").upper()
+    if method not in ("GET", "POST"):
+        method = "POST"
+
+    fields = dict(schema.get("extra_fields") or {})
+    fields[from_name] = from_str
+    fields[to_name] = to_str
+    fields[status_name] = status_val
+    if csrf_name and csrf_val:
+        fields[csrf_name] = csrf_val
+    if schema.get("submit_name"):
+        fields[schema["submit_name"]] = schema.get("submit_value") or "Search"
+
+    t0 = time.time()
+    print(f"   ⚡ [Direct Filtered {method}] Submitting {status_filter} ({from_str} -> {to_str}) directly from dashboard (bypassing unfiltered GET)...")
+    try:
+        driver.set_page_load_timeout(120)
+        driver.execute_script("""
+            const action = arguments[0];
+            const method = arguments[1];
+            const fields = arguments[2];
+            const form = document.createElement('form');
+            form.method = method;
+            form.action = action;
+            form.style.display = 'none';
+            for (const [k, v] of Object.entries(fields)) {
+                const inp = document.createElement('input');
+                inp.type = 'hidden';
+                inp.name = k;
+                inp.value = v;
+                form.appendChild(inp);
+            }
+            document.body.appendChild(form);
+            form.submit();
+        """, action_url, method, fields)
+
+        # Wait up to 85s for stockdispatch filtered table to finish rendering
+        deadline = time.time() + 85.0
+        while time.time() < deadline:
+            time.sleep(1.0)
+            try:
+                cur_url = (driver.current_url or "").lower()
+                if "site/login" in cur_url:
+                    print("   ℹ️ Direct filtered submit redirected to login; falling back to standard navigation.")
+                    return False
+                if "stockdispatch" in cur_url:
+                    ready = driver.execute_script("""
+                        const dp = document.getElementById('datepicker');
+                        const tb = document.querySelector('#my-table-sorter tbody, table.dataTable tbody, table tbody');
+                        const bodyTxt = (document.body ? document.body.innerText : '') || '';
+                        return !!(dp && (tb || bodyTxt.includes('No results')));
+                    """)
+                    if ready:
+                        time.sleep(1.5)
+                        # Verify datepicker reflects requested window (or form accepted POST)
+                        actual_dp = driver.execute_script("return (document.getElementById('datepicker') || {}).value || '';") or ""
+                        if actual_dp and (start_date.strftime("%d") in actual_dp or start_date.strftime("%b").lower() in actual_dp.lower()):
+                            print(f"   ✅ Direct filtered {method} loaded in {time.time() - t0:.1f}s (skipped 140s unfiltered GET!).")
+                            return True
+                        # Even if datepicker reset visually, check if table already rendered filtered rows; fall back cleanly to UI search on the loaded page
+                        print(f"   ✅ Direct {method} reached stockdispatch in {time.time() - t0:.1f}s (applying UI filter to guarantee exact range).")
+                        return "LANDED_NEEDS_FILTER"
+            except Exception:
+                pass
+    except Exception as e_direct:
+        print(f"   ℹ️ Direct filtered submit warning ({str(e_direct).splitlines()[0]}); falling back to standard GET.")
+    return False
+
+
 def scrape_permits_from_stock_dispatch(
     driver,
     wait,
@@ -1821,6 +1996,8 @@ def scrape_permits_from_stock_dispatch(
     extraction_errors_count = 0
     scrape_success = True
     
+    direct_filtered_done = False
+    config_dir_sd = automation_utils.get_data_dir()
     if "stockdispatch" in driver.current_url and len(driver.find_elements(By.ID, "datepicker")) > 0:
         print("   ℹ️ Already on stockdispatch page with active DOM, reusing existing session.")
     else:
@@ -1832,18 +2009,32 @@ def scrape_permits_from_stock_dispatch(
             parts = portal_url.split("/")
             base_url = f"{parts[0]}//{parts[2]}"
         dispatch_url = f"{base_url}/index.php/Retailer/Retailer/Indentlist?param=stockdispatch"
-        automation_utils.navigate_to_url_with_retry(driver, dispatch_url)
-        time.sleep(3)
+
+        direct_res = try_direct_filtered_stockdispatch_submit(
+            driver, wait, dispatch_url, start_date, end_date, status_filter, config_dir_sd
+        )
+        if direct_res is True:
+            direct_filtered_done = True
+        elif direct_res == "LANDED_NEEDS_FILTER":
+            direct_filtered_done = False
+        else:
+            # Fallback to standard GET with 220s timeout for heavy IMFL initial PHP render
+            fallback_timeout = 220 if bond_type == "IMFL" else 120
+            automation_utils.navigate_to_url_with_retry(driver, dispatch_url, page_load_timeout=fallback_timeout)
+            time.sleep(3)
+            capture_stockdispatch_form_schema(driver, config_dir_sd)
     
     try:
-        set_date_input(driver, wait, "datepicker", start_date)
-        set_date_input(driver, wait, "datepicker1", end_date)
-        
-        select_status_dropdown(driver, wait, status_filter)
-        
-        search_btn = driver.find_element(By.XPATH, "//button[contains(., 'Search')] | //input[contains(@value, 'Search')] | //a[contains(., 'Search')] | //input[@type='submit']")
-        driver.execute_script("arguments[0].click();", search_btn)
-        time.sleep(4)
+        if not direct_filtered_done:
+            capture_stockdispatch_form_schema(driver, config_dir_sd)
+            set_date_input(driver, wait, "datepicker", start_date)
+            set_date_input(driver, wait, "datepicker1", end_date)
+            
+            select_status_dropdown(driver, wait, status_filter)
+            
+            search_btn = driver.find_element(By.XPATH, "//button[contains(., 'Search')] | //input[contains(@value, 'Search')] | //a[contains(., 'Search')] | //input[@type='submit']")
+            driver.execute_script("arguments[0].click();", search_btn)
+            time.sleep(4)
         
         set_table_page_size_100(driver)
         

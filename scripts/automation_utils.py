@@ -85,11 +85,11 @@ def navigate_to_url_with_retry(driver, url, max_retries=5, wait_time=5, page_loa
     if page_load_timeout is None:
         is_login = "site/login" in (url or "").lower()
         if using_public_indian_proxy:
-            # Keep login fast-fail (45s), but allow 120s for heavy IMFL stockdispatch initial PHP render
-            page_load_timeout = 45 if is_login else 120
+            # Keep login fast-fail (45s), but allow 220s for heavy IMFL unfiltered stockdispatch PHP render (measured 133-144s)
+            page_load_timeout = 45 if is_login else 220
         else:
-            # Static Indian proxy / direct: 60s for login, 120s for heavy stockdispatch queries
-            page_load_timeout = 60 if is_login else 120
+            # Static Indian proxy / direct: 60s for login, 180s for heavy stockdispatch queries
+            page_load_timeout = 60 if is_login else 180
 
     if using_public_indian_proxy and max_retries > 2:
         max_retries = 2
