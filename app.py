@@ -387,10 +387,12 @@ def _trigger_async_datastore_sync(config_dir: str) -> None:
         try:
             ds_res = datastore_sync.sync_from_github_datastore(config_dir, force=False)
             if ds_res.get("updated_files"):
-                _FILE_RECORDS_CACHE.clear()
+                with _FILE_RECORDS_LOCK:
+                    _FILE_RECORDS_CACHE.clear()
                 _FILE_COMPLETED_IIDS_CACHE.clear()
                 _RECONCILED_PENDING_CACHE.clear()
-                _MOVEMENT_RESPONSE_CACHE.clear()
+                with _MOVEMENT_CACHE_LOCK:
+                    _MOVEMENT_RESPONSE_CACHE.clear()
         except Exception as e_ds:
             print(f"⚠️ Background data-store check warning: {e_ds}")
         finally:
@@ -2069,8 +2071,21 @@ def _compute_movement_analytics_sync(
         except Exception as e_ds:
             print(f"⚠️ On-demand data-store check warning: {e_ds}")
     else:
-        # Never block HTTP requests waiting on GitHub network I/O; check incrementally in background
-        _trigger_async_datastore_sync(config_dir)
+        # Fast ETag check (0ms within 60s, ~80ms on 304, <=4s cap) so waking from Fly.io
+        # suspend immediately serves newly scraped data-store files on the first page load.
+        try:
+            ds_res = datastore_sync.sync_from_github_datastore(
+                config_dir, force=False, min_interval_sec=60, timeout=4
+            )
+            if ds_res.get("updated_files"):
+                with _FILE_RECORDS_LOCK:
+                    _FILE_RECORDS_CACHE.clear()
+                _FILE_COMPLETED_IIDS_CACHE.clear()
+                _RECONCILED_PENDING_CACHE.clear()
+                with _MOVEMENT_CACHE_LOCK:
+                    _MOVEMENT_RESPONSE_CACHE.clear()
+        except Exception as e_ds:
+            print(f"⚠️ Quick data-store check warning: {e_ds}")
 
     cache_sig = _get_movement_cache_signature(config_dir)
     cache_key = ((mode or "day").lower().strip(), date or "", start_date or "", end_date or "", bool(include_permits), cache_sig)
