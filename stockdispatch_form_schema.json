@@ -1,0 +1,13 @@
+{
+  "action": "https://stateexcise.assam.gov.in/index.php/Retailer/Retailer/Indentlist?param=stockdispatch",
+  "btn_onclick": "",
+  "csrf_name": "",
+  "extra_fields": {},
+  "from_name": "datepicker",
+  "has_onsubmit": false,
+  "method": "POST",
+  "status_name": "",
+  "submit_name": "",
+  "submit_value": "",
+  "to_name": "datepicker1"
+}
